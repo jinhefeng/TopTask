@@ -148,7 +148,7 @@ private extension TrayDimensions {
                                 self.resizePopover(TraySizing.ideal(.editor,count:5).cgSize)
                                 later {
                                     let large = self.popover?.contentSize ?? .zero
-                                    checks["editorExpands"] = large.width > medium.width && large.height >= medium.height
+                                    checks["editorExpands"] = large.width >= medium.width && large.height > medium.height
                                     if let view = self.popover?.contentViewController?.view {
                                         checks["hostFillsPopover"] = abs(view.bounds.width-large.width) < 2 && abs(view.bounds.height-large.height) < 2
                                     }
@@ -205,6 +205,38 @@ private extension TrayDimensions {
             result["editorFixtureEmpty"] = true
             result["editorVisible"] = panel.isShown
             result["editorSizeMatches"] = abs(view.bounds.width-panel.contentSize.width)<2 && abs(view.bounds.height-panel.contentSize.height)<2
+            panel.close()
+            self.captureSparseSmoke(report:report,checks:result,button:button)
+        }
+    }
+    private func captureSparseSmoke(report:URL,checks:[String:Bool],button:NSStatusBarButton) {
+        var result = checks
+        let fixture = TaskStore(url:report.deletingLastPathComponent().appendingPathComponent("sparse-fixture.json"))
+        let saved=fixture.apply("sparse layout") { b in
+            for (index,title) in ["准备项目计划","梳理后续工作及安排","核对交付事项"].enumerated() {
+                _ = try b.add(title:title,detail:"",due:Date().addingTimeInterval(Double(index+1)*86400),important:.init(high:true),urgent:.init(high:true))
+            }
+        }
+        fixture.dismissMessage()
+        result["sparseFixtureThree"]=saved && fixture.book.pending.count==3
+        let panel=NSPopover(); panel.behavior = .transient; panel.animates=false
+        let host=NSHostingController(rootView:WorkspaceView(compact:true,showMain:{},resizeTray:{ [weak self] ideal in self?.requestTrayResize(ideal) },initialMode:.quadrant).environmentObject(fixture))
+        host.sizingOptions=[]
+        panel.contentViewController=host
+        self.popover=panel
+        self.trayIdeal=TraySizing.ideal(.quadrant,count:3).cgSize
+        self.resizePopover(self.trayIdeal!)
+        panel.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.8) {
+            let view=host.view
+            view.layoutSubtreeIfNeeded()
+            if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+                view.cacheDisplay(in:view.bounds,to:bitmap)
+                if let png=bitmap.representation(using:.png,properties:[:]) {
+                    do { try png.write(to:report.deletingLastPathComponent().appendingPathComponent("sparse-preview.png")); result["sparseRendered"]=true } catch { result["sparseRendered"]=false }
+                }
+            }
+            result["sparseUsesRequestedSize"] = abs(view.bounds.height-panel.contentSize.height)<2
             panel.close()
             self.captureDensitySmoke(report:report,checks:result,button:button)
         }
@@ -563,6 +595,7 @@ private struct WorkspaceView: View {
                 Text("\(tasks.count)").font(.caption.monospacedDigit().weight(.semibold)).foregroundStyle(color)
                     .padding(.horizontal,6).padding(.vertical,2).background(color.opacity(0.11),in:Capsule())
             }.padding(.bottom,2)
+            if !tasks.isEmpty {
             ScrollView {
                 LazyVStack(spacing:1) {
                     ForEach(Array(tasks.enumerated()),id:\.element.id) { index, task in
@@ -583,9 +616,10 @@ private struct WorkspaceView: View {
                     }
                 }.frame(maxWidth:.infinity)
             }.frame(maxHeight:.infinity)
+            }
             GapDrop(label:tasks.isEmpty ? "拖入任务" : "拖至末尾",accept:{ payload in
                 if let id=UUID(uuidString:payload) { store.moveQuadrant(id,important:important,urgent:urgent,before:nil) }
-            })
+            }, expand:tasks.isEmpty)
         }.padding(7).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
             .background(color.opacity(0.045),in:RoundedRectangle(cornerRadius:9))
             .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(color.opacity(0.22)))
@@ -629,7 +663,7 @@ private struct TaskRow: View {
             Button(action:complete){Image(systemName:"circle").font(.system(size:15)).foregroundStyle(.secondary)}
                 .buttonStyle(.plain).help("完成任务").accessibilityLabel("完成 \(task.title)")
             Button(action:open){ HStack(spacing:4) {
-                Text(task.title).font(.system(size:dense ? 13 : 14,weight:.medium)).lineLimit(1).truncationMode(.tail).layoutPriority(1)
+                Text(task.title).font(.system(size:dense ? 13 : 14,weight:.medium)).lineLimit(1).truncationMode(.tail).layoutPriority(1).help(task.title)
                 Spacer(minLength:3)
                 if let date=task.due { Text(dueLabel(date)).font(.caption2).foregroundStyle(date<Date() ? Color.red : .secondary).lineLimit(1).fixedSize() }
             }.contentShape(Rectangle()) }.buttonStyle(.plain)
@@ -703,10 +737,11 @@ private struct InsertionGap: ViewModifier {
 private struct GapDrop:View {
     let label:String
     let accept:(String)->Void
+    var expand:Bool = false
     @State private var active=false
     var body:some View {
         Text(label).font(.caption2).foregroundStyle(active ? Color.accentColor : .secondary)
-            .frame(maxWidth:.infinity,minHeight:20)
+            .frame(maxWidth:.infinity,minHeight:20,maxHeight:expand ? .infinity : 20)
             .background(active ? Color.accentColor.opacity(0.10):Color.clear,in:RoundedRectangle(cornerRadius:5))
             .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(active ? Color.accentColor : Color.secondary.opacity(0.25),style:StrokeStyle(lineWidth:1,dash:[4,4])))
             .onDrop(of:[UTType.text],isTargeted:$active){ providers in decodeDrop(providers,accept:accept) }

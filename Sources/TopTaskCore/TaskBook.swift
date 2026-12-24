@@ -229,7 +229,9 @@ public enum TraySizing {
         case .top:
             return TrayDimensions(width: 460, height: min(590, max(n == 0 ? 260 : 235, 150 + Double(min(n,10))*34) + extra))
         case .quadrant:
-            return TrayDimensions(width: 680, height: min(790, max(360, 190 + Double(min(n,20))*32) + extra))
+            // Budget for both quadrant headers, both drop targets and the
+            // tray's own toolbar/footer *before* adding space for task rows.
+            return TrayDimensions(width: 720, height: min(790, max(n == 0 ? 330 : 400, 300 + Double(min(n,20))*32) + extra))
         case .editor: return TrayDimensions(width: 720, height: min(800, 480 + Double(max(1,min(n,12)))*24 + extra))
         case .detail: return TrayDimensions(width: 430, height: 425 + extra)
         case .history: return TrayDimensions(width: 430, height: min(550, max(280, 145 + Double(min(n,10))*45) + extra))
@@ -237,16 +239,29 @@ public enum TraySizing {
     }
     public static func quadrantRowHeights(available: Double, topCount: Int, bottomCount: Int) -> (Double, Double) {
         let total = max(0, available)
-        let floor = min(96, total / 2)
-        let a = max(floor, 56 + Double(max(0, topCount)) * 30)
-        let b = max(floor, 56 + Double(max(0, bottomCount)) * 30)
+        let topN = max(0, topCount)
+        let bottomN = max(0, bottomCount)
+        let floor = min(76, total / 2)
+        let a = floor + Double(topN)*32
+        let b = floor + Double(bottomN)*32
         if a + b <= total {
-            let slack = (total - a - b) / 2
-            return (a + slack, b + slack)
+            let slack = total - a - b
+            // Empty rows stay compact and remain useful drop targets;
+            // let populated rows use available space instead.
+            let share = topN == 0 && bottomN == 0 ? 0.5 :
+                topN == 0 ? 0 : bottomN == 0 ? 1 : Double(topN)/Double(topN+bottomN)
+            let top = a + slack*share
+            return (top, total-top)
         }
         let remaining = total - 2 * floor
-        let demand = (a - floor) + (b - floor)
-        let top = floor + (demand > 0 ? remaining * (a - floor) / demand : remaining / 2)
+        // Preserve all rows of the smaller non-empty partition where feasible;
+        // only the overflowing partition needs to scroll.
+        if topN > 0 && bottomN > 0 {
+            if a <= total * 0.46 { return (a,total-a) }
+            if b <= total * 0.46 { return (total-b,b) }
+        }
+        let demand = Double(topN+bottomN)
+        let top = floor + (demand > 0 ? remaining * Double(topN) / demand : remaining / 2)
         return (top, total - top)
     }
     public static func fit(_ ideal: TrayDimensions, visible: TrayDimensions) -> TrayDimensions {

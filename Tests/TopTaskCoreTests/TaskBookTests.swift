@@ -11,7 +11,7 @@ final class TaskBookTests: XCTestCase {
         XCTAssertLessThan(empty.height,ten.height)
         XCTAssertEqual(ten,TraySizing.ideal(.top,count:100))
         XCTAssertGreaterThan(TraySizing.ideal(.quadrant).width,empty.width)
-        XCTAssertGreaterThan(TraySizing.ideal(.editor).width,TraySizing.ideal(.quadrant).width)
+        XCTAssertGreaterThanOrEqual(TraySizing.ideal(.editor).width,TraySizing.ideal(.quadrant).width)
         XCTAssertEqual(TraySizing.fit(TraySizing.ideal(.editor),visible:TrayDimensions(width:560,height:490)),TrayDimensions(width:528,height:450))
         XCTAssertGreaterThan(TraySizing.ideal(.top,count:2,banner:true).height,TraySizing.ideal(.top,count:2).height)
     }
@@ -21,12 +21,26 @@ final class TaskBookTests: XCTestCase {
         XCTAssertEqual(balanced.0,balanced.1)
         let skewed = TraySizing.quadrantRowHeights(available:600,topCount:18,bottomCount:0)
         XCTAssertGreaterThan(skewed.0,400)
-        XCTAssertGreaterThanOrEqual(skewed.1,96)
+        XCTAssertEqual(skewed.1,76)
         XCTAssertEqual(skewed.0+skewed.1,600,accuracy:0.001)
         let tiny = TraySizing.quadrantRowHeights(available:100,topCount:99,bottomCount:0)
         XCTAssertEqual(tiny.0,50); XCTAssertEqual(tiny.1,50)
         XCTAssertGreaterThan(TraySizing.ideal(.quadrant,count:20).height,TraySizing.ideal(.quadrant,count:4).height)
         XCTAssertEqual(TraySizing.ideal(.top,count:10),TraySizing.ideal(.top,count:100))
+    }
+
+    func testSparseQuadrantDoesNotClipThreeRows() {
+        let ideal = TraySizing.ideal(.quadrant,count:3)
+        // Conservative tray chrome allowance measured from the native layout.
+        let available=ideal.height-150
+        let heights=TraySizing.quadrantRowHeights(available:available,topCount:3,bottomCount:0)
+        XCTAssertGreaterThanOrEqual(heights.0,76+3*32)
+        XCTAssertEqual(heights.1,76)
+        let reverse=TraySizing.quadrantRowHeights(available:available,topCount:0,bottomCount:3)
+        XCTAssertEqual(reverse.0,76)
+        XCTAssertGreaterThanOrEqual(reverse.1,76+3*32)
+        let uneven=TraySizing.quadrantRowHeights(available:440,topCount:12,bottomCount:3)
+        XCTAssertGreaterThanOrEqual(uneven.1,76+3*32)
     }
 
     func testRankPreviewSingleDraftAcrossRepeatedMoves() throws {
