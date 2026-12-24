@@ -14,7 +14,8 @@ import TopTaskCore
 
     init(url: URL? = nil) {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        persistence = BookPersistence(url: url ?? directory.appendingPathComponent("TopTask/tasks.json"))
+        let override = ProcessInfo.processInfo.environment["TOPTASK_DATA_PATH"].flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0) : nil }
+        persistence = BookPersistence(url: url ?? override ?? directory.appendingPathComponent("TopTask/tasks.json"))
         do { book = try persistence.load() }
         catch { loadFailed = true; failure = "无法读取任务数据。原文件未修改，请检查备份。\n\(error.localizedDescription)" }
     }
@@ -290,6 +291,7 @@ private struct TaskRow: View {
     let open:()->Void
     let complete:()->Void
     let cancel:()->Void
+    @State private var hovering = false
     var body: some View {
         HStack(spacing:dense ? 6 : 10) {
             Image(systemName:"line.3.horizontal").font(.caption).foregroundStyle(.tertiary)
@@ -303,7 +305,14 @@ private struct TaskRow: View {
                 Spacer(minLength:3)
                 if let date=task.due { Text(dueLabel(date)).font(.caption2).foregroundStyle(date<Date() ? Color.red : .secondary).lineLimit(1).fixedSize() }
             }.contentShape(Rectangle()) }.buttonStyle(.plain)
-        }.padding(.horizontal,dense ? 6 : 9).padding(.vertical,9)
+            Menu {
+                Button("完成任务",action:complete)
+                Button("撤销任务",action:cancel)
+                Button("查看详情",action:open)
+            } label: { Image(systemName:"ellipsis").font(.caption).frame(width:14) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden)
+            .fixedSize().opacity(hovering ? 1 : 0.55).help("任务操作")
+        }.onHover { hovering = $0 }.padding(.horizontal,dense ? 6 : 9).padding(.vertical,9)
             .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:7))
             .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(Color(nsColor:.separatorColor).opacity(0.5)))
             .contextMenu { Button("完成任务",action:complete); Button("撤销任务",action:cancel); Button("查看详情",action:open) }
