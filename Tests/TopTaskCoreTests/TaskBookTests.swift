@@ -7,13 +7,26 @@ final class TaskBookTests: XCTestCase {
     func testTraySizingFitsContentAndDisplay() {
         let empty = TraySizing.ideal(.top)
         let ten = TraySizing.ideal(.top,count:10)
-        XCTAssertEqual(empty.width,400)
+        XCTAssertEqual(empty.width,460)
         XCTAssertLessThan(empty.height,ten.height)
         XCTAssertEqual(ten,TraySizing.ideal(.top,count:100))
         XCTAssertGreaterThan(TraySizing.ideal(.quadrant).width,empty.width)
         XCTAssertGreaterThan(TraySizing.ideal(.editor).width,TraySizing.ideal(.quadrant).width)
         XCTAssertEqual(TraySizing.fit(TraySizing.ideal(.editor),visible:TrayDimensions(width:560,height:490)),TrayDimensions(width:528,height:450))
         XCTAssertGreaterThan(TraySizing.ideal(.top,count:2,banner:true).height,TraySizing.ideal(.top,count:2).height)
+    }
+
+    func testQuadrantAdaptiveSpace() {
+        let balanced = TraySizing.quadrantRowHeights(available:600,topCount:8,bottomCount:8)
+        XCTAssertEqual(balanced.0,balanced.1)
+        let skewed = TraySizing.quadrantRowHeights(available:600,topCount:18,bottomCount:0)
+        XCTAssertGreaterThan(skewed.0,400)
+        XCTAssertGreaterThanOrEqual(skewed.1,96)
+        XCTAssertEqual(skewed.0+skewed.1,600,accuracy:0.001)
+        let tiny = TraySizing.quadrantRowHeights(available:100,topCount:99,bottomCount:0)
+        XCTAssertEqual(tiny.0,50); XCTAssertEqual(tiny.1,50)
+        XCTAssertGreaterThan(TraySizing.ideal(.quadrant,count:20).height,TraySizing.ideal(.quadrant,count:4).height)
+        XCTAssertEqual(TraySizing.ideal(.top,count:10),TraySizing.ideal(.top,count:100))
     }
 
     func testRankPreviewSingleDraftAcrossRepeatedMoves() throws {

@@ -227,13 +227,27 @@ public enum TraySizing {
         let extra: Double = banner ? 38 : 0
         switch surface {
         case .top:
-            return TrayDimensions(width: 400, height: min(610, max(n == 0 ? 285 : 255, 178 + Double(min(n,10))*40) + extra))
+            return TrayDimensions(width: 460, height: min(590, max(n == 0 ? 260 : 235, 150 + Double(min(n,10))*34) + extra))
         case .quadrant:
-            return TrayDimensions(width: 580, height: min(570, max(420, 240 + Double(min(n,8))*39) + extra))
-        case .editor: return TrayDimensions(width: 620, height: min(650,550 + Double(max(1,min(n,5)))*20) + extra)
+            return TrayDimensions(width: 680, height: min(790, max(360, 190 + Double(min(n,20))*32) + extra))
+        case .editor: return TrayDimensions(width: 720, height: min(800, 480 + Double(max(1,min(n,12)))*24 + extra))
         case .detail: return TrayDimensions(width: 430, height: 425 + extra)
         case .history: return TrayDimensions(width: 430, height: min(550, max(280, 145 + Double(min(n,10))*45) + extra))
         }
+    }
+    public static func quadrantRowHeights(available: Double, topCount: Int, bottomCount: Int) -> (Double, Double) {
+        let total = max(0, available)
+        let floor = min(96, total / 2)
+        let a = max(floor, 56 + Double(max(0, topCount)) * 30)
+        let b = max(floor, 56 + Double(max(0, bottomCount)) * 30)
+        if a + b <= total {
+            let slack = (total - a - b) / 2
+            return (a + slack, b + slack)
+        }
+        let remaining = total - 2 * floor
+        let demand = (a - floor) + (b - floor)
+        let top = floor + (demand > 0 ? remaining * (a - floor) / demand : remaining / 2)
+        return (top, total - top)
     }
     public static func fit(_ ideal: TrayDimensions, visible: TrayDimensions) -> TrayDimensions {
         TrayDimensions(width: min(ideal.width,max(1,visible.width-32)),

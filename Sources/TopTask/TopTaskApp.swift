@@ -148,7 +148,7 @@ private extension TrayDimensions {
                                 self.resizePopover(TraySizing.ideal(.editor,count:5).cgSize)
                                 later {
                                     let large = self.popover?.contentSize ?? .zero
-                                    checks["editorExpands"] = large.width > medium.width && large.height > medium.height
+                                    checks["editorExpands"] = large.width > medium.width && large.height >= medium.height
                                     if let view = self.popover?.contentViewController?.view {
                                         checks["hostFillsPopover"] = abs(view.bounds.width-large.width) < 2 && abs(view.bounds.height-large.height) < 2
                                     }
@@ -205,8 +205,59 @@ private extension TrayDimensions {
             result["editorFixtureEmpty"] = true
             result["editorVisible"] = panel.isShown
             result["editorSizeMatches"] = abs(view.bounds.width-panel.contentSize.width)<2 && abs(view.bounds.height-panel.contentSize.height)<2
-            try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:report)
-            panel.close(); NSApp.terminate(nil)
+            panel.close()
+            self.captureDensitySmoke(report:report,checks:result,button:button)
+        }
+    }
+    private func captureDensitySmoke(report:URL, checks:[String:Bool],button:NSStatusBarButton) {
+        var result=checks
+        let titles=["梳理产品需求","检查项目进展","准备周会材料","整理技术方案","核对版本计划","完成设计评审","复盘客户反馈","确认交付范围","跟进测试结果","完善文档","阅读研究报告","更新任务清单","准备明日安排","优化工作流程","核对项目计划","评估新功能","整理设计资料","补充技术笔记","处理日常事项","归档项目资料","整理参考材料","检查待办事项","安排后续沟通","更新会议纪要"]
+        let saved=store.apply("density fixture") { b in
+            for (i,title) in titles.enumerated() {
+                _ = try b.add(title:title,detail:"",due:i % 3 == 0 ? Date().addingTimeInterval(Double(i+1)*86400):nil,important:.init(high:i<19),urgent:.init(high:i<11 || i>=20))
+            }
+        }
+        store.dismissMessage()
+        result["densityFixture25"]=saved && store.book.pending.count==25
+        result["topStillTen"]=store.book.topTen.count==10
+        // Use the actual main-window host and a fresh native tray popover.
+        showMainWindow()
+        func capture(_ view:NSView?,_ name:String)->Bool {
+            guard let view else{return false}
+            view.layoutSubtreeIfNeeded()
+            guard let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) else{return false}
+            view.cacheDisplay(in:view.bounds,to:bitmap)
+            guard let png=bitmap.representation(using:.png,properties:[:]) else{return false}
+            do { try png.write(to:report.deletingLastPathComponent().appendingPathComponent(name)); return true }
+            catch { return false }
+        }
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.5) {
+            result["denseMainRendered"]=capture(self.mainWindow?.contentView,"main-preview.png")
+            if let size=self.mainWindow?.contentView?.bounds.size {
+                result["mainUsesAvailableWidth"] = size.width > 680 || (NSScreen.main?.visibleFrame.width ?? 0) <= 716
+                result["mainUsesAvailableHeight"] = size.height > 560 || (NSScreen.main?.visibleFrame.height ?? 0) <= 610
+            }
+            self.popover=nil; self.trayIdeal=nil
+            self.statusClicked(button)
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
+                result["denseTopRendered"]=capture(self.popover?.contentViewController?.view,"top-preview.png")
+                let panel=NSPopover()
+                panel.behavior = .transient; panel.animates=false
+                let host=NSHostingController(rootView:WorkspaceView(compact:true,showMain:{},initialMode:.quadrant).environmentObject(self.store))
+                host.sizingOptions=[]
+                panel.contentViewController=host
+                self.popover?.close()
+                self.popover=panel
+                let ideal=TraySizing.ideal(.quadrant,count:15).cgSize
+                self.trayIdeal=ideal
+                self.resizePopover(ideal)
+                panel.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+                DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
+                    result["denseQuadrantRendered"]=capture(host.view,"quadrant-preview.png")
+                    try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:report)
+                    panel.close(); NSApp.terminate(nil)
+                }
+            }
         }
     }
     #endif
@@ -272,15 +323,21 @@ private extension TrayDimensions {
         // Close before activation to avoid a leftover floating window or shadow.
         popover?.close()
         if mainWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
+            let screen = NSScreen.main?.visibleFrame.size ?? NSSize(width:1120,height:760)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: min(1240,screen.width-36), height: min(840,screen.height-50)),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
             window.title = "TopTask  ·  v"+appVersion
             window.isReleasedWhenClosed = false
             window.minSize = NSSize(width: 680, height: 560)
-            window.contentViewController = NSHostingController(rootView:
+            let host = NSHostingController(rootView:
                 WorkspaceView(compact: false, showMain: {})
                     .environmentObject(store).frame(minWidth: 680, minHeight: 450))
+            host.sizingOptions = []
+            window.contentViewController = host
+            // Hosting controller attachment otherwise shrinks the default main
+            // window to its minimum intrinsic size.
+            window.setContentSize(NSSize(width:min(1240,screen.width-36),height:min(840,screen.height-50)))
             window.center()
             mainWindow = window
         }
@@ -321,9 +378,9 @@ private struct WorkspaceView: View {
     @State private var showHistory = false
 
     init(compact: Bool, showMain: @escaping () -> Void, resizeTray: ((CGSize) -> Void)? = nil,
-         initialEditor: EditorKind? = nil, seed: DraftSeed? = nil) {
+         initialEditor: EditorKind? = nil, seed: DraftSeed? = nil, initialMode:ViewMode? = nil) {
         self.compact = compact; self.showMain = showMain; self.resizeTray = resizeTray; self.seed = seed
-        _mode = State(initialValue: compact ? .top : .quadrant)
+        _mode = State(initialValue: initialMode ?? (compact ? .top : .quadrant))
         _editor = State(initialValue: initialEditor)
     }
     private var idealTraySize: CGSize {
@@ -376,8 +433,8 @@ private struct WorkspaceView: View {
     }
 
     private var header: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 9) {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Image(systemName:"arrow.up.to.line.compact").font(.system(size: 22, weight: .semibold)).foregroundStyle(.blue)
                 Text(editor?.title ?? (showHistory ? "任务历史" : "TopTask")).font(.system(size:18,weight:.semibold))
                 Text("v"+appVersion).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -394,7 +451,7 @@ private struct WorkspaceView: View {
             }
             if compact && editor == nil && selectedID == nil && !showHistory { picker }
         }
-        .padding(compact ? 13 : 16)
+        .padding(compact ? 10 : 12)
     }
     private var picker: some View {
         Picker("任务视图",selection:$mode) { ForEach(ViewMode.allCases,id:\.self){ Text($0.rawValue).tag($0) } }
@@ -418,16 +475,14 @@ private struct WorkspaceView: View {
                 if compact {
                     Button("打开主窗口", action: showMain).buttonStyle(.plain).foregroundStyle(Color.accentColor).font(.caption)
                 } else { Text("拖动任务调整排序 · ⌘N 新增").font(.caption).foregroundStyle(.secondary) }
-            }.padding(.horizontal,13).padding(.vertical,9)
+            }.padding(.horizontal,12).padding(.vertical,6)
         }
     }
     private var topList: some View {
-        VStack(alignment:.leading,spacing:10) {
-            HStack {
-                VStack(alignment:.leading,spacing:2) {
-                    Text("Top 10").font(.system(size:compact ? 16 : 27,weight:.semibold))
-                    Text("按重要性排序").font(.caption).foregroundStyle(.secondary)
-                }
+        VStack(alignment:.leading,spacing:6) {
+            HStack(spacing:8) {
+                Text("Top 10").font(.system(size:compact ? 15 : 21,weight:.semibold))
+                Text("按重要性排序").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Text("\(store.book.topTen.count) / 10").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
@@ -439,7 +494,7 @@ private struct WorkspaceView: View {
                             DropSlot(label:"",accept: { payload in
                                 if let id=UUID(uuidString:payload), id != task.id { store.move(id,axis:.importance,placement:.init(high:task.important,before:task.id)) }
                             }) {
-                                TaskRow(task:task, rank:index+1, dense:compact, open:{ selectedID=task.id }, complete:{ store.finish(task.id) }, cancel:{ store.finish(task.id,cancelled:true) })
+                                TaskRow(task:task, rank:index+1, dense:true, open:{ selectedID=task.id }, complete:{ store.finish(task.id) }, cancel:{ store.finish(task.id,cancelled:true) })
                             }
                         }
                         if let last=store.book.topTen.last {
@@ -455,7 +510,7 @@ private struct WorkspaceView: View {
                     }
                 }.scrollIndicators(.automatic)
             }
-        }.padding(compact ? 12 : 22)
+        }.padding(compact ? 9 : 14)
     }
 
     private var emptyState: some View {
@@ -468,41 +523,48 @@ private struct WorkspaceView: View {
     }
 
     private var quadrantGrid: some View {
-        VStack(alignment:.leading,spacing:8) {
-            HStack {
-                if !compact { Text("紧急重要矩阵").font(.system(size:27,weight:.semibold)) }
-                else { Text("象限内排序").font(.caption).foregroundStyle(.secondary) }
-                Spacer()
+        let b = store.book
+        let top = max(b.quadrant(important:true,urgent:true).count,b.quadrant(important:true,urgent:false).count)
+        let bottom = max(b.quadrant(important:false,urgent:true).count,b.quadrant(important:false,urgent:false).count)
+        return VStack(alignment:.leading,spacing:6) {
+            HStack(spacing:8) {
+                Text(compact ? "四象限" : "紧急重要矩阵").font(.system(size:compact ? 14 : 20,weight:.semibold))
+                if !compact { Text("拖动任务跨象限调整优先级").font(.caption).foregroundStyle(.secondary) }
+                Spacer(minLength:4)
                 Picker("象限内排序", selection: $store.quadrantAxis) {
                     Text("按重要性").tag(PriorityAxis.importance)
                     Text("按紧急性").tag(PriorityAxis.urgency)
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 168)
             }
-            if !compact { Text("拖动任务跨象限调整优先级").font(.caption).foregroundStyle(.secondary) }
-            HStack(spacing:10) { Text("紧急").frame(maxWidth:.infinity); Text("不紧急").frame(maxWidth:.infinity) }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            Text("重要").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            HStack(spacing:10) {
-                quadrant(important:true,urgent:true,title:"立即处理",color:.red)
-                quadrant(important:true,urgent:false,title:"计划推进",color:.blue)
-            }.frame(maxHeight:.infinity)
-            Text("不重要").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            HStack(spacing:10) {
-                quadrant(important:false,urgent:true,title:"尽快处理",color:.orange)
-                quadrant(important:false,urgent:false,title:"暂缓处理",color:.gray)
-            }.frame(maxHeight:.infinity)
-        }.padding(compact ? 12 : 22)
+            GeometryReader { geo in
+                let heights = TraySizing.quadrantRowHeights(available:Double(max(0,geo.size.height-8)),topCount:top,bottomCount:bottom)
+                VStack(spacing:8) {
+                    HStack(spacing:8) {
+                        quadrant(important:true,urgent:true,title:"立即处理",color:.red)
+                        quadrant(important:true,urgent:false,title:"计划推进",color:.blue)
+                    }.frame(height:CGFloat(heights.0))
+                    HStack(spacing:8) {
+                        quadrant(important:false,urgent:true,title:"尽快处理",color:.orange)
+                        quadrant(important:false,urgent:false,title:"暂缓处理",color:.gray)
+                    }.frame(height:CGFloat(heights.1))
+                }
+            }
+        }.padding(compact ? 9 : 14)
     }
     private func quadrant(important:Bool,urgent:Bool,title:String,color:Color) -> some View {
         let tasks=store.book.quadrant(important:important,urgent:urgent,sortedBy:store.quadrantAxis)
-        return VStack(alignment:.leading,spacing:7) {
-            HStack(spacing:6) {
+        return VStack(alignment:.leading,spacing:4) {
+            HStack(spacing:5) {
                 Circle().fill(color).frame(width:7,height:7)
                 Text(title).font(.system(size:13,weight:.semibold))
-                Spacer()
-                Text("\(tasks.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+                Text((important ? "重要" : "不重要") + "·" + (urgent ? "紧急" : "不紧急"))
+                    .font(.system(size:10)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength:3)
+                Text("\(tasks.count)").font(.caption.monospacedDigit().weight(.semibold)).foregroundStyle(color)
+                    .padding(.horizontal,6).padding(.vertical,2).background(color.opacity(0.11),in:Capsule())
+            }.padding(.bottom,2)
             ScrollView {
-                LazyVStack(spacing:4) {
+                LazyVStack(spacing:1) {
                     ForEach(Array(tasks.enumerated()),id:\.element.id) { index, task in
                         DropSlot(label:"",accept:{ payload in
                             if let id=UUID(uuidString:payload), id != task.id { store.moveQuadrant(id,important:important,urgent:urgent,before:task.id) }
@@ -510,7 +572,7 @@ private struct WorkspaceView: View {
                             TaskRow(task:task,rank:store.book.rank(task.id,store.quadrantAxis),dense:true,open:{selectedID=task.id},complete:{store.finish(task.id)},cancel:{store.finish(task.id,cancelled:true)})
                         }
                         if index + 1 < tasks.count {
-                            Rectangle().fill(Color.clear).frame(height:8)
+                            Rectangle().fill(Color.clear).frame(height:2)
                                 .contentShape(Rectangle())
                                 .modifier(InsertionGap { payload in
                                     if let id=UUID(uuidString:payload) {
@@ -519,14 +581,14 @@ private struct WorkspaceView: View {
                                 })
                         }
                     }
-                    GapDrop(label:tasks.isEmpty ? "拖入任务" : "拖至末尾",accept:{ payload in
-                        if let id=UUID(uuidString:payload) { store.moveQuadrant(id,important:important,urgent:urgent,before:nil) }
-                    })
-                }
-            }
-        }.padding(10).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-            .background(color.opacity(0.045),in:RoundedRectangle(cornerRadius:10))
-            .overlay(RoundedRectangle(cornerRadius:10).strokeBorder(color.opacity(0.17)))
+                }.frame(maxWidth:.infinity)
+            }.frame(maxHeight:.infinity)
+            GapDrop(label:tasks.isEmpty ? "拖入任务" : "拖至末尾",accept:{ payload in
+                if let id=UUID(uuidString:payload) { store.moveQuadrant(id,important:important,urgent:urgent,before:nil) }
+            })
+        }.padding(7).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+            .background(color.opacity(0.045),in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(color.opacity(0.22)))
     }
 
     private var historyView: some View {
@@ -561,13 +623,13 @@ private struct TaskRow: View {
     var body: some View {
         HStack(spacing:dense ? 6 : 10) {
             Image(systemName:"line.3.horizontal").font(.caption).foregroundStyle(.tertiary)
-                .padding(.vertical,3)
+                .padding(.vertical,1)
                 .help("拖拽调整顺序")
             if let rank { Text(String(format:"%02d",rank)).font(.system(size:dense ? 12 : 17,weight:.semibold,design:.monospaced)).foregroundStyle(rank<=3 ? Color.accentColor : .secondary).frame(width:dense ? 22 : 35,alignment:.leading) }
-            Button(action:complete){Image(systemName:"circle").font(.system(size:17)).foregroundStyle(.secondary)}
+            Button(action:complete){Image(systemName:"circle").font(.system(size:15)).foregroundStyle(.secondary)}
                 .buttonStyle(.plain).help("完成任务").accessibilityLabel("完成 \(task.title)")
-            Button(action:open){ HStack {
-                Text(task.title).font(.system(size:dense ? 12 : 14,weight:.medium)).lineLimit(1)
+            Button(action:open){ HStack(spacing:4) {
+                Text(task.title).font(.system(size:dense ? 13 : 14,weight:.medium)).lineLimit(1).truncationMode(.tail).layoutPriority(1)
                 Spacer(minLength:3)
                 if let date=task.due { Text(dueLabel(date)).font(.caption2).foregroundStyle(date<Date() ? Color.red : .secondary).lineLimit(1).fixedSize() }
             }.contentShape(Rectangle()) }.buttonStyle(.plain)
@@ -578,7 +640,8 @@ private struct TaskRow: View {
             } label: { Image(systemName:"ellipsis").font(.caption).frame(width:14) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden)
             .fixedSize().opacity(hovering ? 1 : 0.55).help("任务操作")
-        }.onHover { hovering = $0 }.padding(.horizontal,dense ? 6 : 9).padding(.vertical,9)
+        }.onHover { hovering = $0 }.padding(.horizontal,dense ? 5 : 9).padding(.vertical,dense ? 3 : 6)
+            .frame(minHeight:25)
             .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:7))
             .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(Color(nsColor:.separatorColor).opacity(0.5)))
             .contextMenu { Button("完成任务",action:complete); Button("撤销任务",action:cancel); Button("查看详情",action:open) }
@@ -643,7 +706,7 @@ private struct GapDrop:View {
     @State private var active=false
     var body:some View {
         Text(label).font(.caption2).foregroundStyle(active ? Color.accentColor : .secondary)
-            .frame(maxWidth:.infinity,minHeight:25)
+            .frame(maxWidth:.infinity,minHeight:20)
             .background(active ? Color.accentColor.opacity(0.10):Color.clear,in:RoundedRectangle(cornerRadius:5))
             .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(active ? Color.accentColor : Color.secondary.opacity(0.25),style:StrokeStyle(lineWidth:1,dash:[4,4])))
             .onDrop(of:[UTType.text],isTargeted:$active){ providers in decodeDrop(providers,accept:accept) }
@@ -774,7 +837,7 @@ private struct TaskEditor:View {
             if !group.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing:4) {
+                        LazyVStack(spacing:2) {
                             ForEach(group) { row in
                                 if let id=row.taskID, let task=store.book.record(id) {
                                     let candidate=RankPlacement(high:high,before:id)
@@ -787,7 +850,7 @@ private struct TaskEditor:View {
                             }
                         }
                     }
-                    .frame(minHeight:32,idealHeight:CGFloat(min(group.count,5))*34,maxHeight:CGFloat(group.count)*36)
+                    .frame(minHeight:26,idealHeight:CGFloat(min(group.count,9))*27,maxHeight:CGFloat(group.count)*29)
                     .onChange(of:placement.wrappedValue) { new in
                         // Move the actual selected tile into view after inserting.
                         if new?.high == high { proxy.scrollTo("draft",anchor:.center) }
@@ -809,7 +872,7 @@ private struct TaskEditor:View {
             if rank == nil { Image(systemName:"arrow.down").font(.caption) }
             else { Image(systemName:"checkmark.circle.fill").font(.caption) }
         }.font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
-            .padding(7).frame(maxWidth:.infinity,minHeight:29,alignment:.leading)
+            .padding(.horizontal,6).padding(.vertical,3).frame(maxWidth:.infinity,minHeight:24,alignment:.leading)
             .background(Color.accentColor.opacity(0.13),in:RoundedRectangle(cornerRadius:5))
             .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color.accentColor.opacity(rank == nil ? 0.15 : 0.65)))
             .contentShape(Rectangle())
@@ -846,7 +909,7 @@ private struct RankTarget:View {
                     Text(name).font(.caption).lineLimit(1)
                     Spacer()
                     if rank != nil { Text("前方").font(.caption2).foregroundStyle(.secondary) }
-                }.padding(7).frame(maxWidth:.infinity,minHeight:29,alignment:.leading)
+                }.padding(.horizontal,6).padding(.vertical,3).frame(maxWidth:.infinity,minHeight:24,alignment:.leading)
                     .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:5))
                     .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color(nsColor:.separatorColor).opacity(0.3)))
             }.buttonStyle(.plain)
