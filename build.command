@@ -25,8 +25,8 @@ cat >"$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>TopTask</string>
 <key>CFBundleDisplayName</key><string>TopTask</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.2</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.1.3</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict>

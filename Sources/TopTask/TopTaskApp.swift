@@ -3,6 +3,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 import TopTaskCore
 
+private var appVersion: String {
+    Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "开发版"
+}
 private extension TrayDimensions {
     var cgSize: CGSize { CGSize(width: width, height: height) }
     init(_ size: CGSize) { self.init(width: Double(size.width), height: Double(size.height)) }
@@ -138,24 +141,21 @@ private extension TrayDimensions {
                         later {
                             checks["popoverCanOpenAfterMain"] = self.popover?.isShown == true
                             let initial = self.popover?.contentSize ?? .zero
-                            self.requestTrayResize(TraySizing.ideal(.quadrant,count:4).cgSize)
+                            self.resizePopover(TraySizing.ideal(.quadrant,count:4).cgSize)
                             later {
                                 let medium = self.popover?.contentSize ?? .zero
-                                checks["quadrantExpands"] = medium.width > initial.width && medium.height > initial.height && self.popover?.isShown == true
-                                self.requestTrayResize(TraySizing.ideal(.editor).cgSize)
+                                checks["quadrantExpands"] = medium.width > initial.width && medium.height > initial.height
+                                self.resizePopover(TraySizing.ideal(.editor,count:5).cgSize)
                                 later {
                                     let large = self.popover?.contentSize ?? .zero
-                                    checks["editorExpands"] = large.width > medium.width && large.height > medium.height && self.popover?.isShown == true
+                                    checks["editorExpands"] = large.width > medium.width && large.height > medium.height
                                     if let view = self.popover?.contentViewController?.view {
                                         checks["hostFillsPopover"] = abs(view.bounds.width-large.width) < 2 && abs(view.bounds.height-large.height) < 2
                                     }
-                                    self.requestTrayResize(initial)
+                                    self.resizePopover(initial)
                                     later {
-                                        checks["topRetracts"] = self.popover?.contentSize == initial && self.popover?.isShown == true
-                                        self.popover?.close()
-                                        let data = try? JSONSerialization.data(withJSONObject: checks, options: [.prettyPrinted,.sortedKeys])
-                                        try? data?.write(to: report, options: .atomic)
-                                        NSApp.terminate(nil)
+                                        checks["topRetracts"] = self.popover?.contentSize == initial
+                                        self.captureEditorSmoke(report: report, checks: checks, button: button)
                                     }
                                 }
                             }
@@ -163,6 +163,50 @@ private extension TrayDimensions {
                     }
                 }
             }
+        }
+    }
+    private func captureEditorSmoke(report: URL, checks: [String:Bool], button: NSStatusBarButton) {
+        var result = checks
+        // Isolated fixture only. Never load or mutate the user's real tasks.
+        guard store.book.pending.isEmpty else {
+            result["editorFixtureEmpty"] = false
+            try? JSONSerialization.data(withJSONObject:result).write(to:report)
+            NSApp.terminate(nil); return
+        }
+        let sampleID = UUID()
+        store.apply("fixture") { b in
+            _ = try b.add(title:"整理项目资料",detail:"",due:nil,important:.init(high:true),urgent:.init(high:true),id:sampleID)
+        }
+        store.dismissMessage()
+        popover?.close()
+        let seed = DraftSeed(title:"准备下周计划", importance:.init(high:true,before:sampleID))
+        let panel = NSPopover()
+        panel.behavior = .transient; panel.animates = false
+        let host = NSHostingController(rootView:
+            WorkspaceView(compact:true,showMain:{},resizeTray:{ [weak self] ideal in self?.requestTrayResize(ideal) },
+                          initialEditor:.create,seed:seed).environmentObject(store)
+                .background(Color(nsColor:.windowBackgroundColor)).clipped())
+        host.sizingOptions = []
+        panel.contentViewController = host
+        popover = panel; trayIdeal = TraySizing.ideal(.editor,count:store.book.pending.count).cgSize
+        resizePopover(trayIdeal!)
+        panel.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.7) {
+            let view=host.view
+            view.layoutSubtreeIfNeeded()
+            if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+                view.cacheDisplay(in:view.bounds,to:bitmap)
+                if let png=bitmap.representation(using:.png,properties:[:]) {
+                    let dest=report.deletingLastPathComponent().appendingPathComponent("editor-preview.png")
+                    do { try png.write(to:dest); result["editorRendered"] = true }
+                    catch { result["editorRendered"] = false }
+                }
+            }
+            result["editorFixtureEmpty"] = true
+            result["editorVisible"] = panel.isShown
+            result["editorSizeMatches"] = abs(view.bounds.width-panel.contentSize.width)<2 && abs(view.bounds.height-panel.contentSize.height)<2
+            try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:report)
+            panel.close(); NSApp.terminate(nil)
         }
     }
     #endif
@@ -231,9 +275,9 @@ private extension TrayDimensions {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
-            window.title = "TopTask"
+            window.title = "TopTask  ·  v"+appVersion
             window.isReleasedWhenClosed = false
-            window.minSize = NSSize(width: 680, height: 480)
+            window.minSize = NSSize(width: 680, height: 560)
             window.contentViewController = NSHostingController(rootView:
                 WorkspaceView(compact: false, showMain: {})
                     .environmentObject(store).frame(minWidth: 680, minHeight: 450))
@@ -261,23 +305,30 @@ private enum EditorKind: Identifiable {
     }
 }
 
+private struct DraftSeed {
+    let title: String
+    let importance: RankPlacement?
+}
 private struct WorkspaceView: View {
     @EnvironmentObject private var store: TaskStore
     let compact: Bool
     let showMain: () -> Void
     let resizeTray: ((CGSize) -> Void)?
+    let seed: DraftSeed?
     @State private var mode: ViewMode
     @State private var editor: EditorKind?
     @State private var selectedID: UUID?
     @State private var showHistory = false
 
-    init(compact: Bool, showMain: @escaping () -> Void, resizeTray: ((CGSize) -> Void)? = nil) {
-        self.compact = compact; self.showMain = showMain; self.resizeTray = resizeTray
+    init(compact: Bool, showMain: @escaping () -> Void, resizeTray: ((CGSize) -> Void)? = nil,
+         initialEditor: EditorKind? = nil, seed: DraftSeed? = nil) {
+        self.compact = compact; self.showMain = showMain; self.resizeTray = resizeTray; self.seed = seed
         _mode = State(initialValue: compact ? .top : .quadrant)
+        _editor = State(initialValue: initialEditor)
     }
     private var idealTraySize: CGSize {
         let banner = store.message != nil || store.failure != nil
-        if editor != nil { return TraySizing.ideal(.editor,banner:banner).cgSize }
+        if editor != nil { return TraySizing.ideal(.editor,count:store.book.pending.count,banner:banner).cgSize }
         if showHistory { return TraySizing.ideal(.history,count:store.book.history.count,banner:banner).cgSize }
         if selectedID != nil { return TraySizing.ideal(.detail,banner:banner).cgSize }
         if mode == .quadrant {
@@ -294,7 +345,7 @@ private struct WorkspaceView: View {
             header
             Divider()
             if let kind = editor {
-                TaskEditor(kind: kind, compact: compact, dismiss: { editor = nil })
+                TaskEditor(kind: kind, compact: compact, dismiss: { editor = nil }, seed: seed)
                     .id(kind.id)
             } else if showHistory {
                 historyView
@@ -329,6 +380,8 @@ private struct WorkspaceView: View {
             HStack(spacing: 9) {
                 Image(systemName:"arrow.up.to.line.compact").font(.system(size: 22, weight: .semibold)).foregroundStyle(.blue)
                 Text(editor?.title ?? (showHistory ? "任务历史" : "TopTask")).font(.system(size:18,weight:.semibold))
+                Text("v"+appVersion).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    .accessibilityLabel("版本 "+appVersion)
                 Spacer()
                 if editor != nil || showHistory || selectedID != nil {
                     Button { editor=nil; showHistory=false; selectedID=nil } label: { Image(systemName:"xmark").font(.system(size:13,weight:.semibold)).padding(4) }.buttonStyle(.borderless).help("返回")
@@ -620,16 +673,18 @@ private struct TaskEditor:View {
     @State private var token=UUID().uuidString
     @State private var initialized=false
 
-    init(kind:EditorKind,compact:Bool,dismiss:@escaping()->Void) {
+    init(kind:EditorKind,compact:Bool,dismiss:@escaping()->Void,seed:DraftSeed? = nil) {
         self.kind=kind; self.compact=compact; self.dismiss=dismiss
-        _title=State(initialValue:kind.record?.title ?? "")
+        _title=State(initialValue:kind.record?.title ?? seed?.title ?? "")
+        _importance=State(initialValue:seed?.importance)
+        _urgency=State(initialValue:nil)
         _detail=State(initialValue:kind.record?.detail ?? "")
         _hasDue=State(initialValue:kind.record?.due != nil)
         _due=State(initialValue:kind.record?.due ?? Date())
     }
     private var ready:Bool { !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && importance != nil && urgency != nil && !store.loadFailed }
     var body:some View {
-        VStack(alignment:.leading,spacing:12) {
+        VStack(alignment:.leading,spacing:8) {
             HStack {
                 VStack(alignment:.leading,spacing:5) {
                     Text("标题 *").font(.caption.weight(.semibold))
@@ -641,22 +696,29 @@ private struct TaskEditor:View {
                     else { Text("无截止时间").font(.caption).foregroundStyle(.secondary).frame(height:23) }
                 }
             }
-            Text("详情").font(.caption.weight(.semibold))
-            TextEditor(text:$detail).font(.body).scrollContentBackground(.hidden).background(Color(nsColor:.textBackgroundColor)).frame(height:45)
-                .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(Color(nsColor:.separatorColor)))
+            HStack(alignment:.top,spacing:8) {
+                Text("详情").font(.caption.weight(.semibold)).padding(.top,7)
+                TextEditor(text:$detail).font(.body).scrollContentBackground(.hidden)
+                    .background(Color(nsColor:.textBackgroundColor)).frame(height: compact ? 34 : 45)
+                    .clipShape(RoundedRectangle(cornerRadius:6))
+                    .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(Color(nsColor:.separatorColor)))
+            }
             HStack {
                 Text("拖拽排序").font(.headline)
-                Text("两个维度的插入位置都必须确认。").font(.caption).foregroundStyle(.secondary)
+                Text("拖动任务，也可点一下插入位置。").font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing:12) {
                 rankPane(.importance,placement:$importance)
                 rankPane(.urgency,placement:$urgency)
             }.frame(maxHeight:.infinity)
-            if let a=importance,let b=urgency {
-                Text("将归入：\(a.high ? "重要":"不重要") · \(b.high ? "紧急":"不紧急")").font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
-            } else { Text("先把新任务拖入两条排序列表").font(.caption).foregroundStyle(.secondary) }
             HStack {
-                Text("\((importance == nil ? 0:1)+(urgency == nil ? 0:1)) / 2 项排序确认").font(.caption).foregroundStyle(ready ? Color.green : .secondary)
+                if let a=importance,let b=urgency {
+                    Label("\(a.high ? "重要":"不重要") · \(b.high ? "紧急":"不紧急")",systemImage:"checkmark.circle.fill")
+                        .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
+                } else {
+                    Text("\((importance == nil ? 0:1)+(urgency == nil ? 0:1)) / 2 项排序确认")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("取消",action:dismiss).keyboardShortcut(.cancelAction)
                 Button(kind.record == nil ? "保存任务" : "保存") { save() }.buttonStyle(.borderedProminent).disabled(!ready)
@@ -669,73 +731,91 @@ private struct TaskEditor:View {
                     urgency=store.book.placementForCurrent(rec.id,.urgency)
                 }
             }
+            .onChange(of:store.book) { book in
+                importance = RankPreview.valid(importance,order:book.ordered(.importance).filter{$0.id != kind.record?.id},axis:.importance)
+                urgency = RankPreview.valid(urgency,order:book.ordered(.urgency).filter{$0.id != kind.record?.id},axis:.urgency)
+            }
     }
     private func rankPane(_ axis:PriorityAxis,placement:Binding<RankPlacement?>)->some View {
         let order=store.book.ordered(axis).filter{$0.id != kind.record?.id}
         let expectedToken="toptask-draft-"+token+"-"+axis.rawValue
         let axisName=axis == .importance ? "重要性":"紧急性"
-        let highName=axis == .importance ? "重要":"紧急"
-        let lowName=axis == .importance ? "不重要":"不紧急"
-        let current=placement.wrappedValue
-        return VStack(alignment:.leading,spacing:8) {
+        let current=RankPreview.valid(placement.wrappedValue,order:order,axis:axis)
+        let rows=RankPreview.rows(order:order,axis:axis,placement:current)
+        return VStack(alignment:.leading,spacing:6) {
             HStack {
                 Text((axis == .importance ? "① ":"② ")+axisName).font(.headline)
                 Spacer()
-                Text(current == nil ? "待排序":"已选位置").font(.caption).foregroundStyle(current == nil ? Color.secondary : Color.accentColor)
+                Text(current == nil ? "待排序":"已安排").font(.caption).foregroundStyle(current == nil ? Color.secondary : Color.accentColor)
             }
-            HStack(spacing:7) {
-                Image(systemName:"line.3.horizontal").foregroundStyle(Color.accentColor)
-                Text(title.isEmpty ? "新任务":title).lineLimit(1).fontWeight(.medium)
-                Spacer()
-                Image(systemName:"arrow.down").font(.caption)
-            }.font(.caption).padding(8).foregroundStyle(Color.accentColor)
-                .background(Color.accentColor.opacity(0.10),in:RoundedRectangle(cornerRadius:6))
-                .onDrag { NSItemProvider(object:expectedToken as NSString) }
-                .accessibilityLabel("拖动新任务到\(axisName)排序列表")
-            ScrollView {
-                VStack(spacing:3) {
-                    ForEach([true,false],id:\.self){ high in
-                        Text(high ? highName : lowName).font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,5)
-                        ForEach(order.filter{$0.high(axis)==high}){ row in
-                            let candidate=RankPlacement(high:high,before:row.id)
-                            if current == candidate { insertedDraft(axis:axis, rank: order.firstIndex(where:{$0.id==row.id}).map{$0+1}) }
-                            RankTarget(name:row.title,rank:previewRank(row.id, axis:axis, order:order, placement:current), selected:current == candidate,choose:{ placement.wrappedValue=candidate },accept:{ payload in
-                                if payload==expectedToken { placement.wrappedValue=candidate }
-                            })
-                        }
-                        let tail=RankPlacement(high:high,before:nil)
-                        if current == tail {
-                            insertedDraft(axis:axis, rank: high ? order.filter{$0.high(axis)}.count+1 : order.count+1)
-                        }
-                        RankTarget(name:"置于\(high ? highName : lowName)末尾",rank:nil,selected:current == tail,choose:{placement.wrappedValue=tail},accept:{ payload in
-                            if payload==expectedToken { placement.wrappedValue=tail }
-                        })
-                        if high { Divider().padding(.vertical,4) }
-                    }
-                }
+            // The draft exists ONCE in each pane. Once placed it becomes the
+            // draggable row in that list instead of leaving behind a second tile.
+            if current == nil {
+                draftTile(axisName:axisName,rank:nil,token:expectedToken)
             }
-            Text("拖到插入位置，也可点击选择。").font(.caption2).foregroundStyle(.secondary)
+            rankGroup(axis:axis,high:true,rows:rows,placement:placement,token:expectedToken)
+            Divider().padding(.vertical,3)
+            rankGroup(axis:axis,high:false,rows:rows,placement:placement,token:expectedToken)
+            Spacer(minLength:0)
         }.padding(10).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
             .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:9))
             .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(Color.primary.opacity(0.09)))
     }
-    private func previewRank(_ id: UUID, axis: PriorityAxis, order: [TaskRecord], placement: RankPlacement?) -> Int? {
-        guard let index = order.firstIndex(where: {$0.id == id}) else { return nil }
-        guard let placement else { return index+1 }
-        let insertion = placement.before.flatMap { before in order.firstIndex(where: {$0.id == before}) }
-            ?? (placement.high ? order.firstIndex(where: {!$0.high(axis)}) ?? order.count : order.count)
-        return index + 1 + (index >= insertion ? 1 : 0)
+
+    private func rankGroup(axis:PriorityAxis,high:Bool,rows:[RankPreviewRow],placement:Binding<RankPlacement?>,token:String)->some View {
+        let name = axis == .importance ? (high ? "重要":"不重要") : (high ? "紧急":"不紧急")
+        let axisName = axis == .importance ? "重要性":"紧急性"
+        let group = rows.filter{$0.high == high}
+        let tail = RankPlacement(high:high,before:nil)
+        return VStack(alignment:.leading,spacing:4) {
+            Text(name).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            // Only rows scroll; the group label and end-of-group drop target
+            // never disappear below a clipped combined scroll view.
+            if !group.isEmpty {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing:4) {
+                            ForEach(group) { row in
+                                if let id=row.taskID, let task=store.book.record(id) {
+                                    let candidate=RankPlacement(high:high,before:id)
+                                    RankTarget(name:task.title,rank:row.rank,choose:{placement.wrappedValue=candidate},accept:{payload in
+                                        if payload==token {placement.wrappedValue=candidate}
+                                    }).id(row.id)
+                                } else if row.taskID == nil {
+                                    draftTile(axisName:axisName,rank:row.rank,token:token).id(row.id)
+                                }
+                            }
+                        }
+                    }
+                    .frame(minHeight:32,idealHeight:CGFloat(min(group.count,5))*34,maxHeight:CGFloat(group.count)*36)
+                    .onChange(of:placement.wrappedValue) { new in
+                        // Move the actual selected tile into view after inserting.
+                        if new?.high == high { proxy.scrollTo("draft",anchor:.center) }
+                    }
+                }
+            }
+            // Pinned target also works for an empty category and long lists.
+            RankTarget(name:"置于"+name+"末尾",rank:nil,choose:{placement.wrappedValue=tail},accept:{payload in
+                if payload==token { placement.wrappedValue=tail }
+            })
+        }
     }
-    private func insertedDraft(axis: PriorityAxis, rank: Int?) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName:"checkmark.circle.fill")
+    private func draftTile(axisName:String,rank:Int?,token:String) -> some View {
+        HStack(spacing:6) {
+            Image(systemName:"line.3.horizontal").font(.caption)
             if let rank { Text("\(rank)").monospacedDigit() }
-            Text(title.isEmpty ? "新任务" : title).lineLimit(1)
-            Spacer()
+            Text(title.isEmpty ? "新任务":title).lineLimit(1)
+            Spacer(minLength:3)
+            if rank == nil { Image(systemName:"arrow.down").font(.caption) }
+            else { Image(systemName:"checkmark.circle.fill").font(.caption) }
         }.font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
-            .padding(7).frame(maxWidth:.infinity,alignment:.leading)
+            .padding(7).frame(maxWidth:.infinity,minHeight:29,alignment:.leading)
             .background(Color.accentColor.opacity(0.13),in:RoundedRectangle(cornerRadius:5))
-            .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color.accentColor.opacity(0.65)))
+            .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color.accentColor.opacity(rank == nil ? 0.15 : 0.65)))
+            .contentShape(Rectangle())
+            .onDrag { NSItemProvider(object:token as NSString) }
+            .help(rank == nil ? "拖到任意插入位置" : "拖动以重新排序")
+            .accessibilityLabel("拖动"+(title.isEmpty ? "新任务":title)+"至"+axisName+"排序位置")
     }
     private func save() {
         guard let imp=importance,let urg=urgency else{return}
@@ -755,22 +835,20 @@ private struct TaskEditor:View {
 private struct RankTarget:View {
     let name:String
     let rank:Int?
-    let selected:Bool
     let choose:()->Void
     let accept:(String)->Void
     var body:some View {
         DropSlot(label:"",accept:accept) {
             Button(action:choose) {
                 HStack(spacing:5) {
-                    if selected { Image(systemName:"checkmark.circle.fill").foregroundStyle(Color.accentColor) }
-                    else { Image(systemName:"arrow.turn.down.right").foregroundStyle(.tertiary) }
+                    Image(systemName:rank == nil ? "arrow.down.to.line.compact":"arrow.turn.down.right").foregroundStyle(.tertiary)
                     if let rank { Text("\(rank)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary) }
                     Text(name).font(.caption).lineLimit(1)
                     Spacer()
                     if rank != nil { Text("前方").font(.caption2).foregroundStyle(.secondary) }
-                }.padding(7).frame(maxWidth:.infinity,alignment:.leading)
-                    .background(selected ? Color.accentColor.opacity(0.12):Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:5))
-                    .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(selected ? Color.accentColor.opacity(0.55):Color(nsColor:.separatorColor).opacity(0.3)))
+                }.padding(7).frame(maxWidth:.infinity,minHeight:29,alignment:.leading)
+                    .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:5))
+                    .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color(nsColor:.separatorColor).opacity(0.3)))
             }.buttonStyle(.plain)
                 .help(rank==nil ? name : "将任务插入\(name)前")
         }

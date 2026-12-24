@@ -230,7 +230,7 @@ public enum TraySizing {
             return TrayDimensions(width: 400, height: min(610, max(n == 0 ? 285 : 255, 178 + Double(min(n,10))*40) + extra))
         case .quadrant:
             return TrayDimensions(width: 580, height: min(570, max(420, 240 + Double(min(n,8))*39) + extra))
-        case .editor: return TrayDimensions(width: 620, height: 580 + extra)
+        case .editor: return TrayDimensions(width: 620, height: min(650,550 + Double(max(1,min(n,5)))*20) + extra)
         case .detail: return TrayDimensions(width: 430, height: 425 + extra)
         case .history: return TrayDimensions(width: 430, height: min(550, max(280, 145 + Double(min(n,10))*45) + extra))
         }
@@ -238,5 +238,34 @@ public enum TraySizing {
     public static func fit(_ ideal: TrayDimensions, visible: TrayDimensions) -> TrayDimensions {
         TrayDimensions(width: min(ideal.width,max(1,visible.width-32)),
                height: min(ideal.height,max(1,visible.height-40)))
+    }
+}
+
+
+// One draft tile per axis: it is either unplaced or appears exactly once in
+// the prospective order. Existing records retain their identities.
+public struct RankPreviewRow: Identifiable, Equatable, Sendable {
+    public let taskID: UUID?
+    public let rank: Int
+    public let high: Bool
+    public var id: String { taskID?.uuidString ?? "draft" }
+}
+public enum RankPreview {
+    public static func valid(_ placement: RankPlacement?, order: [TaskRecord], axis: PriorityAxis) -> RankPlacement? {
+        guard let placement else { return nil }
+        if let before = placement.before, !order.contains(where: {$0.id == before && $0.high(axis) == placement.high}) { return nil }
+        return placement
+    }
+    public static func rows(order: [TaskRecord], axis: PriorityAxis, placement: RankPlacement?) -> [RankPreviewRow] {
+        let placement = valid(placement,order:order,axis:axis)
+        let insertion = placement.map { p in
+            p.before.flatMap { id in order.firstIndex(where: {$0.id == id}) }
+                ?? (p.high ? order.firstIndex(where: {!$0.high(axis)}) ?? order.count : order.count)
+        }
+        var entries: [(UUID?,Bool)] = order.map { ($0.id,$0.high(axis)) }
+        if let insertion, let placement { entries.insert((nil,placement.high),at:insertion) }
+        return entries.enumerated().map { n, entry in
+            RankPreviewRow(taskID:entry.0,rank:n+1,high:entry.1)
+        }
     }
 }

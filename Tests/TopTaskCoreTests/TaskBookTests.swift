@@ -16,6 +16,22 @@ final class TaskBookTests: XCTestCase {
         XCTAssertGreaterThan(TraySizing.ideal(.top,count:2,banner:true).height,TraySizing.ideal(.top,count:2).height)
     }
 
+    func testRankPreviewSingleDraftAcrossRepeatedMoves() throws {
+        var b = TaskBook()
+        let a = try b.add(title:"A",detail:"",due:nil,important:p(true),urgent:p(false))
+        let c = try b.add(title:"C",detail:"",due:nil,important:p(false),urgent:p(true))
+        let order=b.ordered(.importance)
+        XCTAssertEqual(RankPreview.rows(order:order,axis:.importance,placement:nil).map(\.taskID),[a,c])
+        let first=RankPreview.rows(order:order,axis:.importance,placement:p(true,a))
+        XCTAssertEqual(first.map(\.taskID),[nil,a,c]); XCTAssertEqual(first.map(\.rank),[1,2,3])
+        let moved=RankPreview.rows(order:order,axis:.importance,placement:p(false))
+        XCTAssertEqual(moved.map(\.taskID),[a,c,nil]); XCTAssertEqual(moved.filter{$0.taskID == nil}.count,1)
+        XCTAssertEqual(moved.last?.high,false)
+        XCTAssertNil(RankPreview.valid(p(true,c),order:order,axis:.importance))
+        XCTAssertEqual(RankPreview.rows(order:[],axis:.importance,placement:p(false)).map(\.taskID),[nil])
+        XCTAssertEqual(b.importance,[a,c]) // preview never persists
+    }
+
     func testTopTenStrictImportanceAndCompletion() throws {
         var book = TaskBook()
         let ids = try (0..<15).map { n in try book.add(title: "Task \(n)", detail: "", due: nil, important: p(true), urgent: p(n % 2 == 0)) }
