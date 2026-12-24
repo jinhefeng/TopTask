@@ -1,0 +1,73 @@
+import XCTest
+@testable import TopTaskCore
+
+final class TaskBookTests: XCTestCase {
+    private func p(_ high: Bool, _ before: UUID? = nil) -> RankPlacement { .init(high: high, before: before) }
+
+    func testTopTenStrictImportanceAndCompletion() throws {
+        var book = TaskBook()
+        let ids = try (0..<15).map { n in try book.add(title: "Task \(n)", detail: "", due: nil, important: p(true), urgent: p(n % 2 == 0)) }
+        XCTAssertEqual(book.topTen.map(\.id), Array(ids.prefix(10)))
+        try book.finish(ids[0], now: Date(timeIntervalSince1970: 100))
+        XCTAssertEqual(book.topTen.map(\.id), Array(ids[1...10]))
+        XCTAssertEqual(book.record(ids[0])?.finishedAt, Date(timeIntervalSince1970: 100))
+        XCTAssertNil(book.rank(ids[0], .importance))
+        try book.validate()
+    }
+
+    func testTwoIndependentRanksAndInsertion() throws {
+        var b = TaskBook(); let a = try b.add(title:"A",detail:"",due:nil,important:p(true),urgent:p(false))
+        let c = try b.add(title:"C",detail:"",due:nil,important:p(false),urgent:p(true))
+        let d = try b.add(title:"D",detail:"",due:nil,important:p(true,a),urgent:p(false,a))
+        XCTAssertEqual(b.importance,[d,a,c]); XCTAssertEqual(b.urgency,[c,d,a])
+        try b.move(a,axis:.importance,placement:p(false,c))
+        XCTAssertEqual(b.importance,[d,a,c]); XCTAssertEqual(b.urgency,[c,d,a])
+        XCTAssertFalse(b.record(a)!.important)
+        try b.validate()
+    }
+
+    func testQuadrantMoveOnlyChangesUrgencyWhenCrossingPartition() throws {
+        var b = TaskBook()
+        let a = try b.add(title:"A",detail:"",due:nil,important:p(true),urgent:p(false))
+        let c = try b.add(title:"C",detail:"",due:nil,important:p(true),urgent:p(true))
+        try b.moveToQuadrant(a,important:true,urgent:true,before:c)
+        XCTAssertEqual(b.importance,[a,c]); XCTAssertEqual(b.urgency,[a,c])
+        XCTAssertEqual(b.quadrant(important:true,urgent:true).count,2)
+        try b.moveToQuadrant(c,important:true,urgent:true,before:a)
+        XCTAssertEqual(b.importance,[c,a]); XCTAssertEqual(b.urgency,[a,c])
+        try b.validate()
+    }
+    func testCancellationAndReopeningRestoreWithoutDeletion() throws {
+        var b = TaskBook()
+        let a = try b.add(title:"A",detail:"detail",due:nil,important:p(true),urgent:p(false))
+        let c = try b.add(title:"C",detail:"",due:nil,important:p(true),urgent:p(true))
+        let imp = b.placementForCurrent(a,.importance)!, urg = b.placementForCurrent(a,.urgency)!
+        try b.finish(a,cancelled:true,now:Date(timeIntervalSince1970:200))
+        XCTAssertEqual(b.record(a)?.status,.cancelled)
+        XCTAssertNil(b.record(a)?.finishedAt); XCTAssertNotNil(b.record(a)?.cancelledAt)
+        try b.reopen(a,importance:imp,urgency:urg)
+        XCTAssertEqual(b.importance,[a,c]); XCTAssertEqual(b.urgency,[c,a]); XCTAssertEqual(b.record(a)?.detail,"detail")
+    }
+
+    func testInvalidInsertionIsAtomicAndEmptyTitleRejected() throws {
+        var b = TaskBook()
+        let a = try b.add(title:"A",detail:"",due:nil,important:p(true),urgent:p(false))
+        let old = b
+        XCTAssertThrowsError(try b.add(title:"Bad",detail:"",due:nil,important:p(false,a),urgent:p(true)))
+        XCTAssertEqual(b,old)
+        XCTAssertThrowsError(try b.add(title:" \n ",detail:"",due:nil,important:p(true),urgent:p(true)))
+        XCTAssertEqual(b,old)
+    }
+
+    func testPersistAndLoad() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let p = BookPersistence(url:dir.appendingPathComponent("book.json"))
+        var b = try p.load()
+        _ = try b.add(title:"A",detail:"test",due:Date(timeIntervalSince1970:42),important:self.p(true),urgent:self.p(false))
+        try p.save(b)
+        XCTAssertEqual(try p.load(),b)
+        try Data("invalid".utf8).write(to:p.url)
+        XCTAssertThrowsError(try p.load())
+    }
+}
