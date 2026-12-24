@@ -3,6 +3,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 import TopTaskCore
 
+private extension TrayDimensions {
+    var cgSize: CGSize { CGSize(width: width, height: height) }
+    init(_ size: CGSize) { self.init(width: Double(size.width), height: Double(size.height)) }
+}
+
 @MainActor final class TaskStore: ObservableObject {
     @Published private(set) var book = TaskBook()
     @Published private(set) var message: String?
@@ -57,12 +62,13 @@ import TopTaskCore
 }
 
 /// Native menu-bar lifecycle: one status item, one anchored nonmodal popover,
-/// one main window. Both host the same store. No resizing while visible.
+/// one main window. Both host the same store. AppKit owns nonanimated resizing.
 @MainActor private final class DesktopController: NSObject, NSApplicationDelegate {
     private let store = TaskStore()
     private var item: NSStatusItem?
     private var popover: NSPopover?
     private var mainWindow: NSWindow?
+    private var trayIdeal: CGSize?
     private lazy var contextMenu: NSMenu = {
         let menu = NSMenu()
         let show = NSMenuItem(title: "打开主窗口", action: #selector(showMainWindow), keyEquivalent: "")
@@ -127,14 +133,32 @@ import TopTaskCore
                     checks["rightMenuHasQuit"] = self.contextMenu.items.contains { $0.title == "退出 TopTask" && $0.action == #selector(self.quitApp) }
                     self.showMainWindow()
                     later {
-                        checks["openMainClosesPopover"] = self.popover == nil && self.mainWindow?.isVisible == true
+                        checks["openMainClosesPopover"] = self.popover?.isShown == false && self.mainWindow?.isVisible == true
                         self.statusClicked(button)
                         later {
                             checks["popoverCanOpenAfterMain"] = self.popover?.isShown == true
-                            self.popover?.close()
-                            let data = try? JSONSerialization.data(withJSONObject: checks, options: [.prettyPrinted,.sortedKeys])
-                            try? data?.write(to: report, options: .atomic)
-                            NSApp.terminate(nil)
+                            let initial = self.popover?.contentSize ?? .zero
+                            self.requestTrayResize(TraySizing.ideal(.quadrant,count:4).cgSize)
+                            later {
+                                let medium = self.popover?.contentSize ?? .zero
+                                checks["quadrantExpands"] = medium.width > initial.width && medium.height > initial.height && self.popover?.isShown == true
+                                self.requestTrayResize(TraySizing.ideal(.editor).cgSize)
+                                later {
+                                    let large = self.popover?.contentSize ?? .zero
+                                    checks["editorExpands"] = large.width > medium.width && large.height > medium.height && self.popover?.isShown == true
+                                    if let view = self.popover?.contentViewController?.view {
+                                        checks["hostFillsPopover"] = abs(view.bounds.width-large.width) < 2 && abs(view.bounds.height-large.height) < 2
+                                    }
+                                    self.requestTrayResize(initial)
+                                    later {
+                                        checks["topRetracts"] = self.popover?.contentSize == initial && self.popover?.isShown == true
+                                        self.popover?.close()
+                                        let data = try? JSONSerialization.data(withJSONObject: checks, options: [.prettyPrinted,.sortedKeys])
+                                        try? data?.write(to: report, options: .atomic)
+                                        NSApp.terminate(nil)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -155,25 +179,54 @@ import TopTaskCore
             return
         }
         if let popover, popover.isShown { popover.close(); return }
-        // Size against the display hosting the status item, not the primary screen.
-        let area = sender.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:800,height:800)
-        let size = NSSize(width: min(660, area.width - 32), height: min(650, area.height - 28))
-        let panel = NSPopover()
-        panel.behavior = .transient; panel.animates = false
-        panel.contentSize = size
-        panel.contentViewController = NSHostingController(rootView:
-            WorkspaceView(compact: true, showMain: { [weak self] in self?.showMainWindow() })
-                .environmentObject(store)
-                .frame(width: size.width, height: size.height)
-                .background(Color(nsColor: .windowBackgroundColor)).clipped())
-        popover = panel
+        // Reuse the native popover and its current SwiftUI state.
+        let panel: NSPopover
+        if let existing = popover {
+            panel = existing
+        } else {
+            panel = NSPopover()
+            panel.behavior = .transient; panel.animates = false
+            let host = NSHostingController(rootView:
+                WorkspaceView(compact: true, showMain: { [weak self] in self?.showMainWindow() },
+                              resizeTray: { [weak self] ideal in self?.requestTrayResize(ideal) })
+                    .environmentObject(store)
+                    .background(Color(nsColor: .windowBackgroundColor)).clipped())
+            // No preferred/intrinsic size propagation to the enclosing AppKit window.
+            host.sizingOptions = []
+            panel.contentViewController = host
+            popover = panel
+        }
+        let size = trayIdeal ?? TraySizing.ideal(.top, count: store.book.topTen.count,
+                                                 banner: store.message != nil || store.failure != nil).cgSize
+        resizePopover(size)
         panel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
         panel.contentViewController?.view.window?.makeKey()
     }
 
+    private func requestTrayResize(_ ideal: CGSize) {
+        trayIdeal = ideal
+        // Schedule after the current SwiftUI update, coalescing redundant sizes.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.trayIdeal == ideal else { return }
+            self.resizePopover(ideal)
+        }
+    }
+    private func resizePopover(_ ideal: CGSize) {
+        guard let panel = popover else { return }
+        let area = item?.button?.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:800,height:800)
+        let next = TraySizing.fit(TrayDimensions(ideal), visible: TrayDimensions(area.size)).cgSize
+        guard panel.contentSize != next else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            panel.contentSize = next
+            panel.contentViewController?.view.layoutSubtreeIfNeeded()
+        }
+    }
+
     @objc private func showMainWindow() {
         // Close before activation to avoid a leftover floating window or shadow.
-        popover?.close(); popover = nil
+        popover?.close()
         if mainWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -212,12 +265,29 @@ private struct WorkspaceView: View {
     @EnvironmentObject private var store: TaskStore
     let compact: Bool
     let showMain: () -> Void
+    let resizeTray: ((CGSize) -> Void)?
     @State private var mode: ViewMode
     @State private var editor: EditorKind?
     @State private var selectedID: UUID?
     @State private var showHistory = false
 
-    init(compact: Bool, showMain: @escaping () -> Void) { self.compact = compact; self.showMain = showMain; _mode = State(initialValue: compact ? .top : .quadrant) }
+    init(compact: Bool, showMain: @escaping () -> Void, resizeTray: ((CGSize) -> Void)? = nil) {
+        self.compact = compact; self.showMain = showMain; self.resizeTray = resizeTray
+        _mode = State(initialValue: compact ? .top : .quadrant)
+    }
+    private var idealTraySize: CGSize {
+        let banner = store.message != nil || store.failure != nil
+        if editor != nil { return TraySizing.ideal(.editor,banner:banner).cgSize }
+        if showHistory { return TraySizing.ideal(.history,count:store.book.history.count,banner:banner).cgSize }
+        if selectedID != nil { return TraySizing.ideal(.detail,banner:banner).cgSize }
+        if mode == .quadrant {
+            let b = store.book
+            let rows = max(b.quadrant(important:true,urgent:true).count,b.quadrant(important:true,urgent:false).count)
+                + max(b.quadrant(important:false,urgent:true).count,b.quadrant(important:false,urgent:false).count)
+            return TraySizing.ideal(.quadrant,count:rows,banner:banner).cgSize
+        }
+        return TraySizing.ideal(.top,count:store.book.topTen.count,banner:banner).cgSize
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -247,6 +317,8 @@ private struct WorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .clipped()
+        .onAppear { if compact { resizeTray?(idealTraySize) } }
+        .onChange(of: idealTraySize) { size in if compact { resizeTray?(size) } }
         .onChange(of: store.book) { new in
             if let id = selectedID, new.record(id)?.status != .open { selectedID = nil }
         }

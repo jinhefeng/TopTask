@@ -4,6 +4,18 @@ import XCTest
 final class TaskBookTests: XCTestCase {
     private func p(_ high: Bool, _ before: UUID? = nil) -> RankPlacement { .init(high: high, before: before) }
 
+    func testTraySizingFitsContentAndDisplay() {
+        let empty = TraySizing.ideal(.top)
+        let ten = TraySizing.ideal(.top,count:10)
+        XCTAssertEqual(empty.width,400)
+        XCTAssertLessThan(empty.height,ten.height)
+        XCTAssertEqual(ten,TraySizing.ideal(.top,count:100))
+        XCTAssertGreaterThan(TraySizing.ideal(.quadrant).width,empty.width)
+        XCTAssertGreaterThan(TraySizing.ideal(.editor).width,TraySizing.ideal(.quadrant).width)
+        XCTAssertEqual(TraySizing.fit(TraySizing.ideal(.editor),visible:TrayDimensions(width:560,height:490)),TrayDimensions(width:528,height:450))
+        XCTAssertGreaterThan(TraySizing.ideal(.top,count:2,banner:true).height,TraySizing.ideal(.top,count:2).height)
+    }
+
     func testTopTenStrictImportanceAndCompletion() throws {
         var book = TaskBook()
         let ids = try (0..<15).map { n in try book.add(title: "Task \(n)", detail: "", due: nil, important: p(true), urgent: p(n % 2 == 0)) }

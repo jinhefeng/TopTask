@@ -211,3 +211,32 @@ public struct BookPersistence {
         try writer.encode(book).write(to: url, options: .atomic)
     }
 }
+
+
+// The menu-bar window is intentionally sized for the task being performed.
+// Independent of AppKit, so screen clamping and content bounds are testable.
+public enum TraySurface { case top, quadrant, editor, detail, history }
+public struct TrayDimensions: Equatable, Sendable {
+    public let width: Double
+    public let height: Double
+    public init(width: Double, height: Double) { self.width = width; self.height = height }
+}
+public enum TraySizing {
+    public static func ideal(_ surface: TraySurface, count: Int = 0, banner: Bool = false) -> TrayDimensions {
+        let n = max(0,count)
+        let extra: Double = banner ? 38 : 0
+        switch surface {
+        case .top:
+            return TrayDimensions(width: 400, height: min(610, max(n == 0 ? 285 : 255, 178 + Double(min(n,10))*40) + extra))
+        case .quadrant:
+            return TrayDimensions(width: 580, height: min(570, max(420, 240 + Double(min(n,8))*39) + extra))
+        case .editor: return TrayDimensions(width: 620, height: 580 + extra)
+        case .detail: return TrayDimensions(width: 430, height: 425 + extra)
+        case .history: return TrayDimensions(width: 430, height: min(550, max(280, 145 + Double(min(n,10))*45) + extra))
+        }
+    }
+    public static func fit(_ ideal: TrayDimensions, visible: TrayDimensions) -> TrayDimensions {
+        TrayDimensions(width: min(ideal.width,max(1,visible.width-32)),
+               height: min(ideal.height,max(1,visible.height-40)))
+    }
+}
