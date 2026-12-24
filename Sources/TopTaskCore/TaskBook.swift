@@ -62,8 +62,8 @@ public struct TaskBook: Codable, Equatable, Sendable {
             ($0.finishedAt ?? $0.cancelledAt ?? $0.createdAt) > ($1.finishedAt ?? $1.cancelledAt ?? $1.createdAt)
         }
     }
-    public func quadrant(important: Bool, urgent: Bool) -> [TaskRecord] {
-        pending.filter { $0.important == important && $0.urgent == urgent }
+    public func quadrant(important: Bool, urgent: Bool, sortedBy axis: PriorityAxis = .importance) -> [TaskRecord] {
+        ordered(axis).filter { $0.important == important && $0.urgent == urgent }
     }
     public func rank(_ id: UUID, _ axis: PriorityAxis) -> Int? {
         (axis == .importance ? importance : urgency).firstIndex(of: id).map { $0 + 1 }
@@ -124,17 +124,33 @@ public struct TaskBook: Codable, Equatable, Sendable {
         else { tasks[idx].urgent = placement.high; urgency = order }
     }
 
-    /// Quadrant gestures place the task in importance order. Change urgency only if its partition changes.
-    public mutating func moveToQuadrant(_ id: UUID, important: Bool, urgent: Bool, before: UUID?) throws {
+    /// An explicit row or tail drop reorders the displayed axis.
+    /// An empty quadrant drop changes only the classifications that differ.
+    public mutating func moveToQuadrant(_ id: UUID, important: Bool, urgent: Bool, before: UUID?, sortedBy axis: PriorityAxis = .importance) throws {
         guard let row = record(id), row.status == .open else { throw BookError.missingTask }
         if before == id { return }
         if let before {
             guard let target = record(before), target.status == .open, target.important == important, target.urgent == urgent else { throw BookError.invalidPlacement }
         }
+        let targetRows = quadrant(important: important, urgent: urgent, sortedBy: axis).filter { $0.id != id }
+        let high = axis == .importance ? important : urgent
+        let other: PriorityAxis = axis == .importance ? .urgency : .importance
+        let otherHigh = other == .importance ? important : urgent
         var next = self
-        try next.move(id, axis: .importance, placement: RankPlacement(high: important, before: before))
-        if row.urgent != urgent {
-            try next.move(id, axis: .urgency, placement: RankPlacement(high: urgent, before: before))
+        if let before {
+            try next.move(id, axis: axis, placement: .init(high: high, before: before))
+        } else if let last = targetRows.last {
+            // End of this quadrant, not end of the whole high/low tier.
+            let order = ordered(axis).filter { $0.id != id }
+            let following = order.firstIndex(where: {$0.id == last.id}).flatMap { index in
+                order.dropFirst(index+1).first(where: {$0.high(axis) == high})
+            }
+            try next.move(id, axis: axis, placement: .init(high: high, before: following?.id))
+        } else if row.high(axis) != high {
+            try next.move(id, axis: axis, placement: .init(high: high))
+        }
+        if row.high(other) != otherHigh {
+            try next.move(id, axis: other, placement: .init(high: otherHigh, before: before))
         }
         self = next
     }

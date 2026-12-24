@@ -37,6 +37,35 @@ final class TaskBookTests: XCTestCase {
         XCTAssertEqual(b.importance,[c,a]); XCTAssertEqual(b.urgency,[a,c])
         try b.validate()
     }
+    func testEmptyHorizontalQuadrantPreservesTopTen() throws {
+        var b = TaskBook()
+        let ids = try (0..<11).map { n in try b.add(title:"Task \(n)", detail:"", due:nil, important:p(true), urgent:p(true)) }
+        let original = b.topTen.map(\.id)
+        try b.moveToQuadrant(ids[9], important:true, urgent:false, before:nil)
+        XCTAssertEqual(b.topTen.map(\.id), original)
+        XCTAssertEqual(b.quadrant(important:true,urgent:false).map(\.id), [ids[9]])
+        XCTAssertEqual(b.rank(ids[9],.importance),10)
+        try b.validate()
+    }
+    func testUrgencyOrderingUpdatesQuadrantButNotTop() throws {
+        var b = TaskBook()
+        let a = try b.add(title:"A",detail:"",due:nil,important:p(true),urgent:p(true))
+        let c = try b.add(title:"C",detail:"",due:nil,important:p(true),urgent:p(true))
+        try b.moveToQuadrant(c,important:true,urgent:true,before:a,sortedBy:.urgency)
+        XCTAssertEqual(b.quadrant(important:true,urgent:true,sortedBy:.urgency).map(\.id),[c,a])
+        XCTAssertEqual(b.topTen.map(\.id),[a,c])
+        try b.validate()
+    }
+    func testTailDropOnlyMovesToEndOfTargetQuadrant() throws {
+        var b = TaskBook()
+        let a = try b.add(title:"A",detail:"",due:nil,important:p(true),urgent:p(true))
+        let c = try b.add(title:"C",detail:"",due:nil,important:p(true),urgent:p(true))
+        let d = try b.add(title:"D",detail:"",due:nil,important:p(true),urgent:p(false))
+        try b.moveToQuadrant(a,important:true,urgent:true,before:nil)
+        XCTAssertEqual(b.importance,[c,a,d])
+        XCTAssertEqual(b.urgency,[a,c,d])
+        try b.validate()
+    }
     func testCancellationAndReopeningRestoreWithoutDeletion() throws {
         var b = TaskBook()
         let a = try b.add(title:"A",detail:"detail",due:nil,important:p(true),urgent:p(false))

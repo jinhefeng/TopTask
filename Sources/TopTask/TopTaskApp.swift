@@ -9,6 +9,7 @@ import TopTaskCore
     @Published private(set) var failure: String?
     @Published private(set) var canUndo = false
     @Published private(set) var loadFailed = false
+    @Published var quadrantAxis: PriorityAxis = .importance
     private var previous: TaskBook?
     private let persistence: BookPersistence
 
@@ -40,32 +41,157 @@ import TopTaskCore
     }
     func finish(_ id: UUID, cancelled: Bool = false) { apply(cancelled ? "任务已撤销" : "任务已完成") { try $0.finish(id, cancelled: cancelled) } }
     func move(_ id: UUID, axis: PriorityAxis, placement: RankPlacement) { apply("排序已更新") { try $0.move(id, axis: axis, placement: placement) } }
-    func moveQuadrant(_ id: UUID, important: Bool, urgent: Bool, before: UUID?) { apply("任务位置已更新") { try $0.moveToQuadrant(id, important: important, urgent: urgent, before: before) } }
+    func moveQuadrant(_ id: UUID, important: Bool, urgent: Bool, before: UUID?) { apply("任务位置已更新") { try $0.moveToQuadrant(id, important: important, urgent: urgent, before: before, sortedBy: quadrantAxis) } }
     func dismissMessage() { message = nil }
     func dismissFailure() { if !loadFailed { failure = nil } }
 }
 
-@main struct TopTaskApp: App {
-    @StateObject private var store = TaskStore()
-    var body: some Scene {
-        Window("TopTask", id: "main") {
-            WorkspaceView(compact: false)
-                .environmentObject(store)
-                .frame(minWidth: 680, minHeight: 480)
-        }
-        .defaultSize(width: 1120, height: 760)
-        .commands {
-            CommandGroup(replacing: .undoRedo) { Button("撤销上一次操作") { store.undo() }.keyboardShortcut("z").disabled(!store.canUndo) }
-        }
-        MenuBarExtra {
-            WorkspaceView(compact: true)
-                .environmentObject(store)
-        } label: {
-            Image(systemName: "arrow.up.to.line.compact")
-                .accessibilityLabel("TopTask")
-        }
-        .menuBarExtraStyle(.window)
+@main struct TopTaskApp {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = DesktopController()
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        withExtendedLifetime(delegate) { app.run() }
     }
+}
+
+/// Native menu-bar lifecycle: one status item, one anchored nonmodal popover,
+/// one main window. Both host the same store. No resizing while visible.
+@MainActor private final class DesktopController: NSObject, NSApplicationDelegate {
+    private let store = TaskStore()
+    private var item: NSStatusItem?
+    private var popover: NSPopover?
+    private var mainWindow: NSWindow?
+    private lazy var contextMenu: NSMenu = {
+        let menu = NSMenu()
+        let show = NSMenuItem(title: "打开主窗口", action: #selector(showMainWindow), keyEquivalent: "")
+        show.target = self; menu.addItem(show)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出 TopTask", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self; menu.addItem(quit)
+        return menu
+    }()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let menuBar = NSMenu()
+        let appItem = NSMenuItem(); menuBar.addItem(appItem)
+        let appMenu = NSMenu(title: "TopTask")
+        let quit = NSMenuItem(title: "退出 TopTask", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self; appMenu.addItem(quit); appItem.submenu = appMenu
+        let editItem = NSMenuItem(); menuBar.addItem(editItem)
+        let editMenu = NSMenu(title: "编辑")
+        let undo = NSMenuItem(title: "撤销上一次操作", action: #selector(undoLast), keyEquivalent: "z")
+        undo.target = self; editMenu.addItem(undo); editMenu.addItem(.separator())
+        for (title, selector, key) in [("剪切", #selector(NSText.cut(_:)), "x"), ("复制", #selector(NSText.copy(_:)), "c"), ("粘贴", #selector(NSText.paste(_:)), "v"), ("全选", #selector(NSText.selectAll(_:)), "a")] {
+            editMenu.addItem(withTitle: title, action: selector, keyEquivalent: key)
+        }
+        editItem.submenu = editMenu; NSApp.mainMenu = menuBar
+
+        let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item = status
+        if let button = status.button {
+            button.image = NSImage(systemSymbolName: "arrow.up.to.line.compact", accessibilityDescription: "TopTask")
+            button.image?.isTemplate = true
+            button.target = self; button.action = #selector(statusClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "TopTask · 左键查看任务，右键菜单"
+        }
+        #if TOPTASK_NATIVE_TEST
+        if let path = ProcessInfo.processInfo.environment["TOPTASK_NATIVE_SMOKE_REPORT"],
+           path.hasPrefix("/"), ProcessInfo.processInfo.environment["TOPTASK_DATA_PATH"]?.hasPrefix("/") == true {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.runNativeSmoke(report: URL(fileURLWithPath: path)) }
+            return
+        }
+        #endif
+        showMainWindow()
+    }
+
+    #if TOPTASK_NATIVE_TEST
+    /// Only compiled into an isolated native test build; no production test switches.
+    private func runNativeSmoke(report: URL) {
+        var checks: [String: Bool] = [:]
+        guard let button = item?.button else { NSApp.terminate(nil); return }
+        func later(_ next: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: next) }
+        checks["statusButtonHasWindow"] = button.window != nil
+        statusClicked(button)
+        later {
+            checks["popoverVisible"] = self.popover?.isShown == true
+            let firstSize = self.popover?.contentSize
+            self.statusClicked(button)
+            later {
+                checks["leftClickCloses"] = self.popover?.isShown == false
+                self.statusClicked(button)
+                later {
+                    checks["reopenSameSize"] = self.popover?.isShown == true && self.popover?.contentSize == firstSize
+                    checks["rightMenuHasQuit"] = self.contextMenu.items.contains { $0.title == "退出 TopTask" && $0.action == #selector(self.quitApp) }
+                    self.showMainWindow()
+                    later {
+                        checks["openMainClosesPopover"] = self.popover == nil && self.mainWindow?.isVisible == true
+                        self.statusClicked(button)
+                        later {
+                            checks["popoverCanOpenAfterMain"] = self.popover?.isShown == true
+                            self.popover?.close()
+                            let data = try? JSONSerialization.data(withJSONObject: checks, options: [.prettyPrinted,.sortedKeys])
+                            try? data?.write(to: report, options: .atomic)
+                            NSApp.terminate(nil)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showMainWindow(); return true
+    }
+
+    @objc private func statusClicked(_ sender: NSStatusBarButton) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            popover?.close()
+            NSMenu.popUpContextMenu(contextMenu, with: event, for: sender)
+            return
+        }
+        if let popover, popover.isShown { popover.close(); return }
+        // Size against the display hosting the status item, not the primary screen.
+        let area = sender.window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x:0,y:0,width:800,height:800)
+        let size = NSSize(width: min(660, area.width - 32), height: min(650, area.height - 28))
+        let panel = NSPopover()
+        panel.behavior = .transient; panel.animates = false
+        panel.contentSize = size
+        panel.contentViewController = NSHostingController(rootView:
+            WorkspaceView(compact: true, showMain: { [weak self] in self?.showMainWindow() })
+                .environmentObject(store)
+                .frame(width: size.width, height: size.height)
+                .background(Color(nsColor: .windowBackgroundColor)).clipped())
+        popover = panel
+        panel.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+        panel.contentViewController?.view.window?.makeKey()
+    }
+
+    @objc private func showMainWindow() {
+        // Close before activation to avoid a leftover floating window or shadow.
+        popover?.close(); popover = nil
+        if mainWindow == nil {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                                  backing: .buffered, defer: false)
+            window.title = "TopTask"
+            window.isReleasedWhenClosed = false
+            window.minSize = NSSize(width: 680, height: 480)
+            window.contentViewController = NSHostingController(rootView:
+                WorkspaceView(compact: false, showMain: {})
+                    .environmentObject(store).frame(minWidth: 680, minHeight: 450))
+            window.center()
+            mainWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        mainWindow?.makeKeyAndOrderFront(nil)
+    }
+    @objc private func undoLast() { store.undo() }
+    @objc private func quitApp() { popover?.close(); NSApp.terminate(nil) }
 }
 
 private enum ViewMode: String, CaseIterable { case top = "Top 10", quadrant = "四象限" }
@@ -84,18 +210,14 @@ private enum EditorKind: Identifiable {
 
 private struct WorkspaceView: View {
     @EnvironmentObject private var store: TaskStore
-    @Environment(\.openWindow) private var openWindow
     let compact: Bool
+    let showMain: () -> Void
     @State private var mode: ViewMode
     @State private var editor: EditorKind?
     @State private var selectedID: UUID?
     @State private var showHistory = false
 
-    init(compact: Bool) { self.compact = compact; _mode = State(initialValue: compact ? .top : .quadrant) }
-    private var trayWidth: CGFloat {
-        editor != nil ? 660 : selectedID != nil || showHistory ? 460 : mode == .top ? 420 : 620
-    }
-    private var trayHeight: CGFloat { editor != nil ? 650 : 640 }
+    init(compact: Bool, showMain: @escaping () -> Void) { self.compact = compact; self.showMain = showMain; _mode = State(initialValue: compact ? .top : .quadrant) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -122,8 +244,9 @@ private struct WorkspaceView: View {
             }
             footer
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
-        .frame(width: compact ? trayWidth : nil, height: compact ? trayHeight : nil)
+        .clipped()
         .onChange(of: store.book) { new in
             if let id = selectedID, new.record(id)?.status != .open { selectedID = nil }
         }
@@ -168,7 +291,7 @@ private struct WorkspaceView: View {
                 Text("\(store.book.pending.count) 项待完成").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if compact {
-                    Button("打开主窗口") { NSApp.activate(ignoringOtherApps:true); openWindow(id:"main") }.buttonStyle(.plain).foregroundStyle(Color.accentColor).font(.caption)
+                    Button("打开主窗口", action: showMain).buttonStyle(.plain).foregroundStyle(Color.accentColor).font(.caption)
                 } else { Text("拖动任务调整排序 · ⌘N 新增").font(.caption).foregroundStyle(.secondary) }
             }.padding(.horizontal,13).padding(.vertical,9)
         }
@@ -221,7 +344,16 @@ private struct WorkspaceView: View {
 
     private var quadrantGrid: some View {
         VStack(alignment:.leading,spacing:8) {
-            if !compact { Text("紧急重要矩阵").font(.system(size:27,weight:.semibold)); Text("拖动任务跨象限调整优先级").font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                if !compact { Text("紧急重要矩阵").font(.system(size:27,weight:.semibold)) }
+                else { Text("象限内排序").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Picker("象限内排序", selection: $store.quadrantAxis) {
+                    Text("按重要性").tag(PriorityAxis.importance)
+                    Text("按紧急性").tag(PriorityAxis.urgency)
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 168)
+            }
+            if !compact { Text("拖动任务跨象限调整优先级").font(.caption).foregroundStyle(.secondary) }
             HStack(spacing:10) { Text("紧急").frame(maxWidth:.infinity); Text("不紧急").frame(maxWidth:.infinity) }.font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             Text("重要").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             HStack(spacing:10) {
@@ -236,7 +368,7 @@ private struct WorkspaceView: View {
         }.padding(compact ? 12 : 22)
     }
     private func quadrant(important:Bool,urgent:Bool,title:String,color:Color) -> some View {
-        let tasks=store.book.quadrant(important:important,urgent:urgent)
+        let tasks=store.book.quadrant(important:important,urgent:urgent,sortedBy:store.quadrantAxis)
         return VStack(alignment:.leading,spacing:7) {
             HStack(spacing:6) {
                 Circle().fill(color).frame(width:7,height:7)
@@ -246,11 +378,20 @@ private struct WorkspaceView: View {
             }
             ScrollView {
                 LazyVStack(spacing:4) {
-                    ForEach(tasks) { task in
+                    ForEach(Array(tasks.enumerated()),id:\.element.id) { index, task in
                         DropSlot(label:"",accept:{ payload in
                             if let id=UUID(uuidString:payload), id != task.id { store.moveQuadrant(id,important:important,urgent:urgent,before:task.id) }
                         }) {
-                            TaskRow(task:task,rank:nil,dense:true,open:{selectedID=task.id},complete:{store.finish(task.id)},cancel:{store.finish(task.id,cancelled:true)})
+                            TaskRow(task:task,rank:store.book.rank(task.id,store.quadrantAxis),dense:true,open:{selectedID=task.id},complete:{store.finish(task.id)},cancel:{store.finish(task.id,cancelled:true)})
+                        }
+                        if index + 1 < tasks.count {
+                            Rectangle().fill(Color.clear).frame(height:8)
+                                .contentShape(Rectangle())
+                                .modifier(InsertionGap { payload in
+                                    if let id=UUID(uuidString:payload) {
+                                        store.moveQuadrant(id,important:important,urgent:urgent,before:tasks[index+1].id)
+                                    }
+                                })
                         }
                     }
                     GapDrop(label:tasks.isEmpty ? "拖入任务" : "拖至末尾",accept:{ payload in
@@ -295,7 +436,7 @@ private struct TaskRow: View {
     var body: some View {
         HStack(spacing:dense ? 6 : 10) {
             Image(systemName:"line.3.horizontal").font(.caption).foregroundStyle(.tertiary)
-                .padding(.vertical,3).onDrag { NSItemProvider(object:task.id.uuidString as NSString) }
+                .padding(.vertical,3)
                 .help("拖拽调整顺序")
             if let rank { Text(String(format:"%02d",rank)).font(.system(size:dense ? 12 : 17,weight:.semibold,design:.monospaced)).foregroundStyle(rank<=3 ? Color.accentColor : .secondary).frame(width:dense ? 22 : 35,alignment:.leading) }
             Button(action:complete){Image(systemName:"circle").font(.system(size:17)).foregroundStyle(.secondary)}
@@ -363,6 +504,14 @@ private struct DropSlot<Content:View>: View {
         .onDrop(of:[UTType.text],isTargeted:$targeted){providers in decodeDrop(providers,accept:accept)}
     }
 }
+private struct InsertionGap: ViewModifier {
+    let accept: (String) -> Void
+    @State private var active = false
+    func body(content: Content) -> some View {
+        content.overlay { if active { Capsule().fill(Color.accentColor).frame(height: 3) } }
+            .onDrop(of: [UTType.text], isTargeted: $active) { decodeDrop($0, accept: accept) }
+    }
+}
 private struct GapDrop:View {
     let label:String
     let accept:(String)->Void
@@ -421,7 +570,7 @@ private struct TaskEditor:View {
                 }
             }
             Text("详情").font(.caption.weight(.semibold))
-            TextEditor(text:$detail).font(.body).frame(height:45)
+            TextEditor(text:$detail).font(.body).scrollContentBackground(.hidden).background(Color(nsColor:.textBackgroundColor)).frame(height:45)
                 .overlay(RoundedRectangle(cornerRadius:6).strokeBorder(Color(nsColor:.separatorColor)))
             HStack {
                 Text("拖拽排序").font(.headline)
@@ -477,11 +626,15 @@ private struct TaskEditor:View {
                         Text(high ? highName : lowName).font(.caption.weight(.semibold)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,5)
                         ForEach(order.filter{$0.high(axis)==high}){ row in
                             let candidate=RankPlacement(high:high,before:row.id)
-                            RankTarget(name:row.title,rank:order.firstIndex(where:{$0.id==row.id}).map{$0+1}, selected:current == candidate,choose:{ placement.wrappedValue=candidate },accept:{ payload in
+                            if current == candidate { insertedDraft(axis:axis, rank: order.firstIndex(where:{$0.id==row.id}).map{$0+1}) }
+                            RankTarget(name:row.title,rank:previewRank(row.id, axis:axis, order:order, placement:current), selected:current == candidate,choose:{ placement.wrappedValue=candidate },accept:{ payload in
                                 if payload==expectedToken { placement.wrappedValue=candidate }
                             })
                         }
                         let tail=RankPlacement(high:high,before:nil)
+                        if current == tail {
+                            insertedDraft(axis:axis, rank: high ? order.filter{$0.high(axis)}.count+1 : order.count+1)
+                        }
                         RankTarget(name:"置于\(high ? highName : lowName)末尾",rank:nil,selected:current == tail,choose:{placement.wrappedValue=tail},accept:{ payload in
                             if payload==expectedToken { placement.wrappedValue=tail }
                         })
@@ -491,8 +644,26 @@ private struct TaskEditor:View {
             }
             Text("拖到插入位置，也可点击选择。").font(.caption2).foregroundStyle(.secondary)
         }.padding(10).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-            .background(Color(nsColor:.underPageBackgroundColor),in:RoundedRectangle(cornerRadius:9))
-            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(Color(nsColor:.separatorColor).opacity(0.65)))
+            .background(Color.primary.opacity(0.035),in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(Color.primary.opacity(0.09)))
+    }
+    private func previewRank(_ id: UUID, axis: PriorityAxis, order: [TaskRecord], placement: RankPlacement?) -> Int? {
+        guard let index = order.firstIndex(where: {$0.id == id}) else { return nil }
+        guard let placement else { return index+1 }
+        let insertion = placement.before.flatMap { before in order.firstIndex(where: {$0.id == before}) }
+            ?? (placement.high ? order.firstIndex(where: {!$0.high(axis)}) ?? order.count : order.count)
+        return index + 1 + (index >= insertion ? 1 : 0)
+    }
+    private func insertedDraft(axis: PriorityAxis, rank: Int?) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName:"checkmark.circle.fill")
+            if let rank { Text("\(rank)").monospacedDigit() }
+            Text(title.isEmpty ? "新任务" : title).lineLimit(1)
+            Spacer()
+        }.font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
+            .padding(7).frame(maxWidth:.infinity,alignment:.leading)
+            .background(Color.accentColor.opacity(0.13),in:RoundedRectangle(cornerRadius:5))
+            .overlay(RoundedRectangle(cornerRadius:5).strokeBorder(Color.accentColor.opacity(0.65)))
     }
     private func save() {
         guard let imp=importance,let urg=urgency else{return}
