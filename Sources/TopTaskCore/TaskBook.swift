@@ -62,6 +62,14 @@ public struct TaskBook: Codable, Equatable, Sendable {
             ($0.finishedAt ?? $0.cancelledAt ?? $0.createdAt) > ($1.finishedAt ?? $1.cancelledAt ?? $1.createdAt)
         }
     }
+    /// Completed rows remain historical: they never acquire priority ranks,
+    /// never include cancelled tasks, and use actual completion order.
+    public var completed: [TaskRecord] {
+        history.filter { $0.status == .completed }
+    }
+    public func completedQuadrant(important: Bool, urgent: Bool) -> [TaskRecord] {
+        completed.filter { $0.important == important && $0.urgent == urgent }
+    }
     public func quadrant(important: Bool, urgent: Bool, sortedBy axis: PriorityAxis = .importance) -> [TaskRecord] {
         ordered(axis).filter { $0.important == important && $0.urgent == urgent }
     }
@@ -270,6 +278,37 @@ public enum TraySizing {
     }
 }
 
+
+// Fixed row metrics shared by SwiftUI and tests. Completed rows are strictly
+// opportunistic: they never size a window or enter a scrolling active list.
+public enum CompletionPanel: Sendable {
+    case top, quadrant
+    public static let activeRow: Double = 25
+    public static let completedRow: Double = 24
+    public static let tail: Double = 20
+    public var completedSpacing: Double { self == .top ? 3 : 2 }
+    public var sectionSpacing: Double { self == .top ? 3 : 4 }
+    public func activeHeight(_ count: Int) -> Double {
+        let n = max(0,count)
+        switch self {
+        case .top: return n == 0 ? 0 : Double(n)*(Self.activeRow+3)+Self.tail
+        case .quadrant: return Self.tail + (n == 0 ? 0 : Double(n)*Self.activeRow+Double(n-1)*4+4)
+        }
+    }
+    public func activeFits(available: Double, activeCount: Int) -> Bool {
+        activeHeight(activeCount) <= max(0,available)
+    }
+    public func completedCount(available: Double, activeCount: Int, historyCount: Int) -> Int {
+        guard available.isFinite, activeFits(available:available,activeCount:activeCount) else { return 0 }
+        let gap = self == .top && activeCount == 0 ? 0.0 : sectionSpacing
+        let remaining = available - activeHeight(activeCount) - gap
+        guard remaining >= Self.completedRow else { return 0 }
+        // Floor and cap before rendering. A completed row never partly fits.
+        let limit = self == .top ? max(0,10-max(0,activeCount)) : max(0,historyCount)
+        let count = floor((remaining + completedSpacing)/(Self.completedRow + completedSpacing))
+        return min(max(0,historyCount),limit,Int(min(count,Double(Int32.max))))
+    }
+}
 
 // One draft tile per axis: it is either unplaced or appears exactly once in
 // the prospective order. Existing records retain their identities.

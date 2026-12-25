@@ -154,4 +154,62 @@ final class TaskBookTests: XCTestCase {
         try Data("invalid".utf8).write(to:p.url)
         XCTAssertThrowsError(try p.load())
     }
+    func testCompletedRowsDoNotChangePendingRanksAndIgnoreCancelled() throws {
+        var book = TaskBook()
+        let old = try book.add(title:"old",detail:"",due:nil,important:p(true),urgent:p(true))
+        let other = try book.add(title:"other",detail:"",due:nil,important:p(false),urgent:p(true))
+        let cancelled = try book.add(title:"cancelled",detail:"",due:nil,important:p(true),urgent:p(true))
+        let pending = try book.add(title:"pending",detail:"",due:nil,important:p(true),urgent:p(false))
+        try book.finish(old,now:Date(timeIntervalSince1970:10))
+        try book.finish(other,now:Date(timeIntervalSince1970:20))
+        try book.finish(cancelled,cancelled:true,now:Date(timeIntervalSince1970:30))
+        XCTAssertEqual(book.completed.map(\.id),[other,old])
+        XCTAssertEqual(book.completedQuadrant(important:true,urgent:true).map(\.id),[old])
+        XCTAssertEqual(book.completedQuadrant(important:false,urgent:true).map(\.id),[other])
+        XCTAssertEqual(book.topTen.map(\.id),[pending])
+        XCTAssertNil(book.rank(old,.importance))
+        try book.reopen(old,importance:p(true),urgency:p(true))
+        XCTAssertEqual(book.completed.map(\.id),[other])
+        XCTAssertTrue(book.topTen.contains(where:{$0.id==old}))
+        try book.validate()
+    }
+
+    func testTopCompletedCapacityStrictTenAndExactFit() {
+        let panel=CompletionPanel.top
+        let active=panel.activeHeight(3)
+        XCTAssertEqual(panel.completedCount(available:active-1,activeCount:3,historyCount:99),0)
+        XCTAssertEqual(panel.completedCount(available:active+3+23,activeCount:3,historyCount:99),0)
+        XCTAssertEqual(panel.completedCount(available:active+3+24,activeCount:3,historyCount:99),1)
+        XCTAssertEqual(panel.completedCount(available:1000,activeCount:3,historyCount:99),7)
+        XCTAssertEqual(panel.completedCount(available:1000,activeCount:10,historyCount:99),0)
+        XCTAssertEqual(panel.completedCount(available:24,activeCount:0,historyCount:99),1)
+        XCTAssertEqual(panel.completedCount(available:1000,activeCount:0,historyCount:2),2)
+    }
+
+    func testQuadrantCompletedCapacityNeverConsumesActiveAndTail() {
+        let panel=CompletionPanel.quadrant
+        let active=panel.activeHeight(3)
+        XCTAssertEqual(panel.completedCount(available:active-1,activeCount:3,historyCount:99),0)
+        XCTAssertEqual(panel.completedCount(available:active+4+23,activeCount:3,historyCount:99),0)
+        XCTAssertEqual(panel.completedCount(available:active+4+24,activeCount:3,historyCount:99),1)
+        XCTAssertEqual(panel.completedCount(available:active+4+24+2+24,activeCount:3,historyCount:99),2)
+        XCTAssertEqual(panel.completedCount(available:20+4+24,activeCount:0,historyCount:99),1)
+        XCTAssertEqual(panel.completedCount(available:20,activeCount:0,historyCount:99),0)
+        XCTAssertEqual(panel.completedCount(available:0,activeCount:999,historyCount:99),0)
+    }
+
+    func testCompletedOnlyQuadrantIsStillEmptyForPendingDrop() throws {
+        var book=TaskBook()
+        let active=try book.add(title:"active",detail:"",due:nil,important:p(true),urgent:p(true))
+        let historical=try book.add(title:"historical",detail:"",due:nil,important:p(true),urgent:p(false))
+        try book.finish(historical)
+        XCTAssertTrue(book.quadrant(important:true,urgent:false).isEmpty)
+        XCTAssertEqual(book.completedQuadrant(important:true,urgent:false).map(\.id),[historical])
+        try book.moveToQuadrant(active,important:true,urgent:false,before:nil)
+        XCTAssertEqual(book.quadrant(important:true,urgent:false).map(\.id),[active])
+        XCTAssertEqual(book.completedQuadrant(important:true,urgent:false).map(\.id),[historical])
+        XCTAssertThrowsError(try book.moveToQuadrant(active,important:true,urgent:false,before:historical))
+        try book.validate()
+    }
+
 }

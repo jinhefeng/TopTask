@@ -275,7 +275,8 @@ private extension TrayDimensions {
                 result["denseTopRendered"]=capture(self.popover?.contentViewController?.view,"top-preview.png")
                 let panel=NSPopover()
                 panel.behavior = .transient; panel.animates=false
-                let host=NSHostingController(rootView:WorkspaceView(compact:true,showMain:{},initialMode:.quadrant).environmentObject(self.store))
+                var densityAudit:[String:CompletionAudit]=[:]
+                let host=NSHostingController(rootView:WorkspaceView(compact:true,showMain:{},initialMode:.quadrant,completionAudit:{densityAudit[$0.panel]=$0}).environmentObject(self.store))
                 host.sizingOptions=[]
                 panel.contentViewController=host
                 self.popover?.close()
@@ -286,11 +287,81 @@ private extension TrayDimensions {
                 panel.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
                     result["denseQuadrantRendered"]=capture(host.view,"quadrant-preview.png")
-                    try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:report)
-                    panel.close(); NSApp.terminate(nil)
+                    result["denseQuadrantAllPendingFit"]=densityAudit.count==4 && densityAudit.values.allSatisfy{$0.fits && $0.completed==0} && densityAudit.values.reduce(0){$0+$1.active}==25
+                    panel.close()
+                    self.captureCompletionSmoke(report:report,checks:result,button:button)
                 }
             }
         }
+    }
+    private func captureCompletionSmoke(report:URL,checks:[String:Bool],button:NSStatusBarButton) {
+        var result=checks
+        let fixture=TaskStore(url:report.deletingLastPathComponent().appendingPathComponent("completed-fixture.json"))
+        result["completionFixture"]=fixture.apply("completion fixture") { b in
+            for n in 0..<3 {
+                _ = try b.add(title:"待处理任务 \(n+1)",detail:"",due:nil,important:.init(high:n<2),urgent:.init(high:true))
+            }
+            for n in 0..<16 {
+                let id=try b.add(title:"已完成任务 \(n+1)",detail:"",due:nil,important:.init(high:n%4<2),urgent:.init(high:n%2==0))
+                try b.finish(id,now:Date(timeIntervalSince1970:Double(n+1)))
+            }
+            let id=try b.add(title:"已撤销记录（不展示）",detail:"",due:nil,important:.init(high:true),urgent:.init(high:true))
+            try b.finish(id,cancelled:true)
+        }
+        fixture.dismissMessage()
+        result["completionNotRanked"]=fixture.book.topTen.count==3 && fixture.book.completed.count==16
+        var observed:[String:CompletionAudit]=[:]
+        var retained:[NSPopover]=[]
+        var windows:[NSWindow]=[]
+        let cases:[(String,ViewMode,CGSize,Bool)]=[
+            ("completed-top-roomy",.top,CGSize(width:460,height:540),true),
+            ("completed-top-tight",.top,CGSize(width:460,height:258),true),
+            ("completed-top-overflow",.top,CGSize(width:460,height:210),true),
+            ("completed-quadrants",.quadrant,CGSize(width:720,height:560),true),
+            ("completed-main-quadrants",.quadrant,CGSize(width:880,height:620),false),
+            ("completed-main-top",.top,CGSize(width:880,height:620),false)
+        ]
+        func run(_ index:Int) {
+            guard index<cases.count else {
+                try? JSONSerialization.data(withJSONObject:result,options:[.prettyPrinted,.sortedKeys]).write(to:report)
+                retained.forEach{$0.close()}; windows.forEach{$0.close()}; NSApp.terminate(nil)
+                return
+            }
+            let (name,mode,size,compact)=cases[index]
+            observed=[:]
+            let host=NSHostingController(rootView:WorkspaceView(compact:compact,showMain:{},initialMode:mode,
+                            completionAudit:{observed[$0.panel]=$0}).environmentObject(fixture))
+            host.sizingOptions=[]
+            var panel:NSPopover?; var window:NSWindow?
+            if compact {
+                let p=NSPopover();p.behavior = .transient;p.animates=false;p.contentViewController=host;p.contentSize=size
+                retained.append(p);panel=p;p.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+            } else {
+                let w=NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled,.resizable],backing:.buffered,defer:false)
+                w.isReleasedWhenClosed=false;w.contentViewController=host;w.setContentSize(size);w.center()
+                windows.append(w);window=w;w.makeKeyAndOrderFront(nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.6) {
+                let view=host.view;view.layoutSubtreeIfNeeded()
+                if let bitmap=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+                    view.cacheDisplay(in:view.bounds,to:bitmap)
+                    if let png=bitmap.representation(using:.png,properties:[:]) {
+                        do { try png.write(to:report.deletingLastPathComponent().appendingPathComponent(name+".png"));result[name+"Rendered"]=true }
+                        catch { result[name+"Rendered"]=false }
+                    }
+                }
+                if mode == .top {
+                    if let audit=observed["top"] {
+                        result[name+"Layout"] = audit.active==3 && (name=="completed-top-tight" ? audit.completed==0 && audit.fits : name=="completed-top-overflow" ? audit.completed==0 && !audit.fits : audit.completed==7 && audit.fits)
+                    }
+                } else {
+                    result[name+"Layout"] = observed.count==4 && observed.values.allSatisfy{$0.fits && $0.completed>0} && observed.values.reduce(0){$0+$1.active}==3
+                }
+                result[name+"Observed"] = !observed.isEmpty
+                panel?.close();window?.close();run(index+1)
+            }
+        }
+        run(0)
     }
     #endif
 
@@ -398,20 +469,27 @@ private struct DraftSeed {
     let title: String
     let importance: RankPlacement?
 }
+private struct CompletionAudit:Equatable {
+    let panel:String
+    let active:Int
+    let completed:Int
+    let fits:Bool
+}
 private struct WorkspaceView: View {
     @EnvironmentObject private var store: TaskStore
     let compact: Bool
     let showMain: () -> Void
     let resizeTray: ((CGSize) -> Void)?
     let seed: DraftSeed?
+    let completionAudit: ((CompletionAudit) -> Void)?
     @State private var mode: ViewMode
     @State private var editor: EditorKind?
     @State private var selectedID: UUID?
     @State private var showHistory = false
 
     init(compact: Bool, showMain: @escaping () -> Void, resizeTray: ((CGSize) -> Void)? = nil,
-         initialEditor: EditorKind? = nil, seed: DraftSeed? = nil, initialMode:ViewMode? = nil) {
-        self.compact = compact; self.showMain = showMain; self.resizeTray = resizeTray; self.seed = seed
+         initialEditor: EditorKind? = nil, seed: DraftSeed? = nil, initialMode:ViewMode? = nil, completionAudit: ((CompletionAudit) -> Void)? = nil) {
+        self.compact = compact; self.showMain = showMain; self.resizeTray = resizeTray; self.seed = seed; self.completionAudit = completionAudit
         _mode = State(initialValue: initialMode ?? (compact ? .top : .quadrant))
         _editor = State(initialValue: initialEditor)
     }
@@ -516,33 +594,50 @@ private struct WorkspaceView: View {
                 Text("Top 10").font(.system(size:compact ? 15 : 21,weight:.semibold))
                 Text("按重要性排序").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Text("\(store.book.topTen.count) / 10").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text("\(store.book.topTen.count) 待办 / 10").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
-            if store.book.topTen.isEmpty { emptyState }
-            else {
-                ScrollView {
-                    LazyVStack(spacing:3) {
-                        ForEach(Array(store.book.topTen.enumerated()),id:\.element.id) { index,task in
-                            DropSlot(label:"",accept: { payload in
-                                if let id=UUID(uuidString:payload), id != task.id { store.move(id,axis:.importance,placement:.init(high:task.important,before:task.id)) }
-                            }) {
-                                TaskRow(task:task, rank:index+1, dense:true, open:{ selectedID=task.id }, complete:{ store.finish(task.id) }, cancel:{ store.finish(task.id,cancelled:true) })
-                            }
+            GeometryReader { geo in
+                let pending=store.book.topTen
+                let done=store.book.completed
+                let available=Double(geo.size.height)
+                let count=CompletionPanel.top.completedCount(available:available,activeCount:pending.count,historyCount:done.count)
+                let fits=CompletionPanel.top.activeFits(available:available,activeCount:pending.count)
+                let audit=CompletionAudit(panel:"top",active:pending.count,completed:count,fits:fits)
+                Group {
+                if pending.isEmpty && count == 0 { emptyState }
+                else if !fits {
+                    // Existing active overflow is allowed to scroll, but no completed row can add to it.
+                    ScrollView { VStack(spacing:3) { topPendingRows(pending) } }.scrollIndicators(.automatic)
+                } else {
+                    VStack(spacing:3) {
+                        topPendingRows(pending)
+                        ForEach(done.prefix(count)) { task in
+                            CompletedTaskRow(task:task,restore:{ editor = .reopen(task) })
                         }
-                        if let last=store.book.topTen.last {
-                            GapDrop(label:"拖至此处调整到本组末尾", accept:{ payload in
-                                if let id=UUID(uuidString:payload) { 
-                                    // Insert immediately after the last displayed task, not after hidden rows.
-                                    let order=store.book.ordered(.importance)
-                                    let next=order.dropFirst((order.firstIndex{ $0.id == last.id } ?? 0)+1).first{ $0.important == last.important && $0.id != id }
-                                    store.move(id,axis:.importance,placement:.init(high:last.important,before:next?.id))
-                                }
-                            })
-                        }
-                    }
-                }.scrollIndicators(.automatic)
+                    }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+                }
+                }.onAppear { completionAudit?(audit) }.onChange(of:audit) { completionAudit?($0) }
             }
         }.padding(compact ? 9 : 14)
+    }
+
+    @ViewBuilder private func topPendingRows(_ tasks:[TaskRecord]) -> some View {
+        ForEach(Array(tasks.enumerated()),id:\.element.id) { index,task in
+            DropSlot(label:"",accept: { payload in
+                if let id=UUID(uuidString:payload), id != task.id { store.move(id,axis:.importance,placement:.init(high:task.important,before:task.id)) }
+            }) {
+                TaskRow(task:task,rank:index+1,dense:true,open:{selectedID=task.id},complete:{store.finish(task.id)},cancel:{store.finish(task.id,cancelled:true)})
+            }
+        }
+        if let last=tasks.last {
+            GapDrop(label:"拖至此处调整到本组末尾",accept:{ payload in
+                if let id=UUID(uuidString:payload) {
+                    let order=store.book.ordered(.importance)
+                    let next=order.dropFirst((order.firstIndex{ $0.id == last.id } ?? 0)+1).first{ $0.important == last.important && $0.id != id }
+                    store.move(id,axis:.importance,placement:.init(high:last.important,before:next?.id))
+                }
+            })
+        }
     }
 
     private var emptyState: some View {
@@ -595,34 +690,64 @@ private struct WorkspaceView: View {
                 Text("\(tasks.count)").font(.caption.monospacedDigit().weight(.semibold)).foregroundStyle(color)
                     .padding(.horizontal,6).padding(.vertical,2).background(color.opacity(0.11),in:Capsule())
             }.padding(.bottom,2)
-            if !tasks.isEmpty {
-            ScrollView {
-                LazyVStack(spacing:1) {
-                    ForEach(Array(tasks.enumerated()),id:\.element.id) { index, task in
-                        DropSlot(label:"",accept:{ payload in
-                            if let id=UUID(uuidString:payload), id != task.id { store.moveQuadrant(id,important:important,urgent:urgent,before:task.id) }
-                        }) {
-                            TaskRow(task:task,rank:store.book.rank(task.id,store.quadrantAxis),dense:true,open:{selectedID=task.id},complete:{store.finish(task.id)},cancel:{store.finish(task.id,cancelled:true)})
-                        }
-                        if index + 1 < tasks.count {
-                            Rectangle().fill(Color.clear).frame(height:2)
-                                .contentShape(Rectangle())
-                                .modifier(InsertionGap { payload in
-                                    if let id=UUID(uuidString:payload) {
-                                        store.moveQuadrant(id,important:important,urgent:urgent,before:tasks[index+1].id)
-                                    }
-                                })
-                        }
+            GeometryReader { geo in
+                let done=store.book.completedQuadrant(important:important,urgent:urgent)
+                let available=Double(geo.size.height)
+                let count=CompletionPanel.quadrant.completedCount(available:available,activeCount:tasks.count,historyCount:done.count)
+                let fits=CompletionPanel.quadrant.activeFits(available:available,activeCount:tasks.count)
+                let audit=CompletionAudit(panel:title,active:tasks.count,completed:count,fits:fits)
+                VStack(alignment:.leading,spacing:4) {
+                    if tasks.isEmpty {
+                        if count > 0 { completedRows(done,count:count,important:important,urgent:urgent) }
+                    } else if fits {
+                        VStack(alignment:.leading,spacing:4) {
+                            VStack(spacing:1) { quadrantPendingRows(tasks,important:important,urgent:urgent) }
+                            if count > 0 { completedRows(done,count:count,important:important,urgent:urgent) }
+                        }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+                    } else {
+                        ScrollView { LazyVStack(spacing:1) { quadrantPendingRows(tasks,important:important,urgent:urgent) } }
+                            .frame(maxHeight:.infinity).scrollIndicators(.automatic)
                     }
-                }.frame(maxWidth:.infinity)
-            }.frame(maxHeight:.infinity)
+                    GapDrop(label:tasks.isEmpty ? "拖入任务" : "拖至末尾",accept:{ payload in
+                        if let id=UUID(uuidString:payload) { store.moveQuadrant(id,important:important,urgent:urgent,before:nil) }
+                    },expand:tasks.isEmpty)
+                }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+                    .onAppear { completionAudit?(audit) }.onChange(of:audit) { completionAudit?($0) }
             }
-            GapDrop(label:tasks.isEmpty ? "拖入任务" : "拖至末尾",accept:{ payload in
-                if let id=UUID(uuidString:payload) { store.moveQuadrant(id,important:important,urgent:urgent,before:nil) }
-            }, expand:tasks.isEmpty)
         }.padding(7).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
             .background(color.opacity(0.045),in:RoundedRectangle(cornerRadius:9))
             .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(color.opacity(0.22)))
+    }
+
+    @ViewBuilder private func quadrantPendingRows(_ tasks:[TaskRecord],important:Bool,urgent:Bool) -> some View {
+            ForEach(Array(tasks.enumerated()),id:\.element.id) { index, task in
+                DropSlot(label:"",accept:{ payload in
+                    if let id=UUID(uuidString:payload),id != task.id { store.moveQuadrant(id,important:important,urgent:urgent,before:task.id) }
+                }) {
+                    TaskRow(task:task,rank:store.book.rank(task.id,store.quadrantAxis),dense:true,open:{selectedID=task.id},complete:{store.finish(task.id)},cancel:{store.finish(task.id,cancelled:true)})
+                }
+                if index + 1 < tasks.count {
+                    Rectangle().fill(Color.clear).frame(height:2)
+                        .contentShape(Rectangle())
+                        .modifier(InsertionGap { payload in
+                            if let id=UUID(uuidString:payload) { store.moveQuadrant(id,important:important,urgent:urgent,before:tasks[index+1].id) }
+                        })
+                }
+            }
+    }
+
+    private func completedRows(_ tasks:[TaskRecord],count:Int,important:Bool,urgent:Bool) -> some View {
+        // In an empty quadrant, historical cards are still part of its valid
+        // drop surface. A completed row is never an insertion/rank anchor.
+        DropSlot(label:"",accept:{payload in
+            if let id=UUID(uuidString:payload) { store.moveQuadrant(id,important:important,urgent:urgent,before:nil) }
+        }) {
+            VStack(spacing:2) {
+                ForEach(tasks.prefix(count)) { task in
+                    CompletedTaskRow(task:task,restore:{editor = .reopen(task)})
+                }
+            }.contentShape(Rectangle())
+        }
     }
 
     private var historyView: some View {
@@ -675,7 +800,7 @@ private struct TaskRow: View {
             .menuStyle(.borderlessButton).menuIndicator(.hidden)
             .fixedSize().opacity(hovering ? 1 : 0.55).help("任务操作")
         }.onHover { hovering = $0 }.padding(.horizontal,dense ? 5 : 9).padding(.vertical,dense ? 3 : 6)
-            .frame(minHeight:25)
+            .frame(height:dense ? CGFloat(CompletionPanel.activeRow) : nil)
             .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:7))
             .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(Color(nsColor:.separatorColor).opacity(0.5)))
             .contextMenu { Button("完成任务",action:complete); Button("撤销任务",action:cancel); Button("查看详情",action:open) }
@@ -686,6 +811,26 @@ private struct TaskRow: View {
         if cal.isDateInToday(date) { return "今天 "+date.formatted(date:.omitted,time:.shortened) }
         if cal.isDateInTomorrow(date) { return "明天 "+date.formatted(date:.omitted,time:.shortened) }
         let f=DateFormatter();f.dateFormat=cal.isDate(date,equalTo:Date(),toGranularity:.year) ? "M/d" : "yyyy/M/d";return f.string(from:date)
+    }
+}
+
+/// Visually subordinate history, not a ranked or draggable pending task.
+private struct CompletedTaskRow: View {
+    let task: TaskRecord
+    let restore: () -> Void
+    var body: some View {
+        HStack(spacing:7) {
+            Image(systemName:"checkmark.circle.fill").font(.system(size:14)).foregroundStyle(.green)
+            Text(task.title).font(.system(size:13)).lineLimit(1).strikethrough().foregroundStyle(.secondary)
+                .help(task.title).layoutPriority(1)
+            Spacer(minLength:3)
+            Button(action:restore) {
+                Image(systemName:"arrow.uturn.backward").font(.system(size:11)).foregroundStyle(.secondary)
+            }.buttonStyle(.plain).help("恢复任务").accessibilityLabel("恢复 "+task.title)
+        }
+        .padding(.horizontal,8).frame(height:CGFloat(CompletionPanel.completedRow))
+        .background(Color(nsColor:.controlBackgroundColor).opacity(0.55),in:RoundedRectangle(cornerRadius:6))
+        .accessibilityElement(children:.contain).accessibilityLabel("已完成："+task.title)
     }
 }
 
